@@ -277,6 +277,13 @@ dsh-image-gen-plugin/
 
 ## 更新记录
 
+### 1.2.3
+
+- **支持 DSH 0.2.3**（最新 `0.2.3-alpha.4`）：`engines.dsh` 与 `@deepseek-ai/dsh-tools` peer 的上限从 `<=0.2.2` 提到 `<=0.2.3`，`0.2.3` 这一行的预发布与正式版都能装，`0.2.4-alpha.1` 起仍然拒绝。
+- `@deepseek-ai/schemastery` peer 补上 0.2.3 随包的 3.20 线：`~3.18.5 || ~3.19.0 || >=3.20.0-alpha.1 <3.21.0`。
+- 对照 0.2.3 源码复核接口：`defineTool`、`ctx.tools.register`、`webServer.register`、`settings.section`、`tool.call.toolview`、locale、`ctx.remote.settings`、`exec.agent.session.header.cwd` 都还在；客户端换成 React 19，本插件手写 `createElement`、只用 State / Effect / Ref 这些保留 API，不需要改代码。
+- 实测：在安装好的 DSH 0.2.3-alpha.4 上 `--dump-config` 正常组合出插件行、Web 客户端正常启动、设置页「图片生成」正常渲染；四套自检分别对着 0.2.3-alpha.4 与 0.2.2-rc.5 全绿。
+
 ### 1.2.2
 
 - **修复 DSH 兼容性判定**：兼容范围改成 `>=0.2.1-rc.2 <=0.2.2` 区间，不再逐个枚举精确版本，所以 `0.2.2-rc.5`（以及 `0.2.2` 这一行后续的预发布与正式版）能直接装上，`0.2.3` 起仍然拒绝。
@@ -333,9 +340,9 @@ dsh plugin --profile web add "D:\MyProject\deepseek-image-generation\dsh-image-g
 
 `1.2.2` 之前 peer 里逐个列精确版本（`0.2.1-rc.2 || 0.2.1-rc.5 || 0.2.2-rc.1`），每出一个 rc 就得发一版，漏掉一个的代价不是警告而是**整包消失**：Host 引导时用 `evaluatePluginCompatibility` 检查每个 profile bundle，不满足就跳过它，症状是工具和设置页一起不见。
 
-现在两处都写成 `>=0.2.1-rc.2 <=0.2.2`：
+现在两处都写成 `>=0.2.1-rc.2 <=0.2.3`：
 
-- `engines.dsh` 是 Host 唯一认的兼容字段；声明了它，`@deepseek-ai/dsh-*` 的 peer 就不再参与兼容判定。判定用 `semver.satisfies(runtime, range, { includePrerelease: true })`，所以 `<=0.2.2` 覆盖 `0.2.2-rc.5` 这类预发布和 `0.2.2` 正式版，而 `0.2.3-alpha.2`（比 `0.2.2` 大）会被拒绝。
+- `engines.dsh` 是 Host 唯一认的兼容字段；声明了它，`@deepseek-ai/dsh-*` 的 peer 就不再参与兼容判定。判定用 `semver.satisfies(runtime, range, { includePrerelease: true })`，所以 `<=0.2.3` 覆盖 `0.2.3-alpha.4` 这类预发布和 `0.2.3` 正式版，而 `0.2.4-alpha.1`（比 `0.2.3` 大）会被拒绝。
 - peer 区间保持同样的写法：peer 的**名字**是裸包名路由表（`readPeerNames` 只读键，不读值），值是一份给人看的同义声明。
 
 升级 DSH 小版本时只改这两处区间，不用再列；`checks/host.mjs` 会把两边都对一遍当前装着的 DSH。
