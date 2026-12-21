@@ -1,52 +1,11 @@
-import { existsSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { register } from 'node:module';
+import './dsh.mjs';
 
 const outbound = [];
 globalThis.fetch = (...args) => {
   outbound.push(String(args[0]));
   throw new Error('network disabled for the pressure run');
 };
-
-function dshRoots() {
-  const roots = [];
-  const require = createRequire(import.meta.url);
-  for (const specifier of ['@deepseek-ai/dsh-tools/package.json', '@deepseek-ai/schemastery/package.json']) {
-    try {
-      roots.push(join(require.resolve(specifier), '..', '..'));
-    } catch {
-      // not installed in this checkout
-    }
-  }
-  if (process.env.DSH_PACKAGE_ROOT) roots.push(process.env.DSH_PACKAGE_ROOT);
-  const globalRoot = join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai');
-  if (existsSync(globalRoot)) roots.push(globalRoot);
-  return [...new Set(roots)];
-}
-
-const packageRoots = dshRoots();
-const targets = { schemastery: 'lib/index.mjs', 'dsh-tools': 'lib/index.js' };
-register(
-  `data:text/javascript;base64,${Buffer.from(`
-    import { existsSync } from 'node:fs';
-    import { join } from 'node:path';
-    import { pathToFileURL } from 'node:url';
-    const roots = ${JSON.stringify(packageRoots)};
-    const targets = ${JSON.stringify(targets)};
-    export async function resolve(specifier, context, next) {
-      const name = specifier.startsWith('@deepseek-ai/') ? specifier.slice('@deepseek-ai/'.length) : '';
-      if (targets[name]) {
-        for (const root of roots) {
-          const candidate = join(root, name, targets[name]);
-          if (existsSync(candidate)) return { url: pathToFileURL(candidate).href, shortCircuit: true };
-        }
-      }
-      return next(specifier, context);
-    }
-  `).toString('base64')}`,
-);
 
 const host = await import('../index.js');
 
@@ -64,9 +23,6 @@ let registered;
 host.apply(
   {
     effect: (fn) => fn(),
-    inject: (names, fn) => {
-      if (names.includes('webServer')) fn({ webServer: { register: () => () => {} } });
-    },
     tools: { register: (definition) => ((registered = definition), () => {}) },
   },
   host.Config({ secret: 'sk-test', outputDir: join(process.cwd(), 'tmp-pressure') }),

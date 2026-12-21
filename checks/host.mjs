@@ -1,54 +1,14 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { register } from 'node:module';
+import { packageRoots } from './dsh.mjs';
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=',
   'base64',
-);
-
-function dshRoots() {
-  const roots = [];
-  const require = createRequire(import.meta.url);
-  for (const specifier of ['@deepseek-ai/dsh-tools/package.json', '@deepseek-ai/schemastery/package.json']) {
-    try {
-      roots.push(join(require.resolve(specifier), '..', '..'));
-    } catch {
-
-    }
-  }
-  if (process.env.DSH_PACKAGE_ROOT) roots.push(process.env.DSH_PACKAGE_ROOT);
-  const globalRoot = join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai');
-  if (existsSync(globalRoot)) roots.push(globalRoot);
-  return [...new Set(roots)];
-}
-
-const packageRoots = dshRoots();
-const targets = { schemastery: 'lib/index.mjs', 'dsh-tools': 'lib/index.js' };
-
-register(
-  `data:text/javascript;base64,${Buffer.from(`
-    import { existsSync } from 'node:fs';
-    import { join } from 'node:path';
-    import { pathToFileURL } from 'node:url';
-    const roots = ${JSON.stringify(packageRoots)};
-    const targets = ${JSON.stringify(targets)};
-    export async function resolve(specifier, context, next) {
-      const name = specifier.startsWith('@deepseek-ai/') ? specifier.slice('@deepseek-ai/'.length) : '';
-      if (targets[name]) {
-        for (const root of roots) {
-          const candidate = join(root, name, targets[name]);
-          if (existsSync(candidate)) return { url: pathToFileURL(candidate).href, shortCircuit: true };
-        }
-        throw new Error('Could not resolve ' + specifier + '; set DSH_PACKAGE_ROOT to a DSH @deepseek-ai directory.');
-      }
-      return next(specifier, context);
-    }
-  `).toString('base64')}`,
 );
 
 const host = await import('../index.js');
@@ -353,21 +313,6 @@ await check('an svg payload decodes as a document, not as a broken image', () =>
   if (!message.includes('did not decode')) throw new Error(`html was accepted: ${message}`);
 });
 
-await check('the served type follows the extension, and vector gets its own policy', () => {
-  if (host.contentType('a.png') !== 'image/png') throw new Error(host.contentType('a.png'));
-  if (host.contentType('a.GIF') !== 'image/gif') throw new Error(host.contentType('a.GIF'));
-  if (host.contentType('a.svg') !== 'image/svg+xml') throw new Error(host.contentType('a.svg'));
-  const headers = host.responseHeadersFor('a.svg', Buffer.from('<svg/>'));
-  if (headers['content-type'] !== 'image/svg+xml') throw new Error(headers['content-type']);
-  if (headers['content-length'] !== '6') throw new Error(headers['content-length']);
-  if (!String(headers['content-security-policy']).includes("default-src 'none'")) {
-    throw new Error('vector output has no content policy');
-  }
-  if (headers['x-content-type-options'] !== 'nosniff') throw new Error('the sniff guard is missing');
-  const pngHeaders = host.responseHeadersFor('a.png', Buffer.from([1, 2, 3]));
-  if ('content-security-policy' in pngHeaders) throw new Error('raster output inherited the vector policy');
-});
-
 await check('a filename never lands on a reserved device name', () => {
 
   for (const reserved of ['CON', 'con', 'PRN', 'AUX', 'NUL', 'COM1', 'lpt9']) {
@@ -603,141 +548,21 @@ await check('a source image reached through a symlink is followed', async () => 
   await rm(dir, { recursive: true, force: true });
 });
 
-await check('a frame written before the index existed is recovered, and nothing else is', async () => {
-
-  const workspace = await mkdtemp(join(tmpdir(), 'dsh-backfill-'));
-  const nested = join(workspace, 'shots', 'deep');
-  await mkdir(nested, { recursive: true });
-  const recovered = join(nested, '2026-10-07T14-35-58-692-a-dog.png');
-  await writeFile(recovered, PNG);
-
-  await writeFile(join(workspace, 'cat.png'), PNG);
-  await writeFile(join(workspace, '2026-10-07T14-35-58-692-notes.txt'), 'not an image');
-  await mkdir(join(workspace, 'node_modules', 'pkg'), { recursive: true });
-  await writeFile(join(workspace, 'node_modules', 'pkg', '2026-10-07T14-35-58-692-hidden.png'), PNG);
-
-  const indexPath = host.indexPathForTests();
-  const before = await readFile(indexPath, 'utf8').catch(() => null);
-  try {
-    await rm(indexPath, { force: true });
-    const added = await host.backfillIndexFrom(workspace);
-    if (added !== 1) throw new Error(`the backfill added ${added} entries, expected 1`);
-    const index = JSON.parse(await readFile(indexPath, 'utf8'));
-    const names = Object.keys(index);
-    if (names.length !== 1) throw new Error(`the index holds ${names.length} entries: ${names.join(', ')}`);
-    if (names[0] !== '2026-10-07T14-35-58-692-a-dog.png') throw new Error(names[0]);
-    if (index[names[0]] !== recovered) throw new Error(index[names[0]]);
-
-    if ((await host.backfillIndexFrom(workspace)) !== 0) throw new Error('a second backfill was not idempotent');
-  } finally {
-    if (before === null) await rm(indexPath, { force: true });
-    else await writeFile(indexPath, before);
-    await rm(workspace, { recursive: true, force: true });
-  }
-});
-
-await check('the workspace scan reaches a frame in a large tree, within a bounded time', async () => {
-
-  const root = await mkdtemp(join(tmpdir(), 'dsh-bigtree-'));
-  for (let d = 0; d < 30; d += 1) {
-    const dir = join(root, `pkg-${String(d).padStart(2, '0')}`, 'src');
-    await mkdir(dir, { recursive: true });
-    for (let f = 0; f < 100; f += 1) await writeFile(join(dir, `file-${f}.png`), 'x');
-  }
-
-  const name = '2026-10-07T14-35-58-692-buried.png';
-  await mkdir(join(root, 'zz-frames'), { recursive: true });
-  await writeFile(join(root, 'zz-frames', name), PNG);
-
-  const config = host.effectiveConfig(host.Config({ secret: 'sk', outputDir: root }));
-  const indexPath = host.indexPathForTests();
-  const before = await readFile(indexPath, 'utf8').catch(() => null);
-  try {
-    await rm(indexPath, { force: true });
-    host.forgetInMemoryFilesForTests();
-    host.rememberWorkspaceForTests(root);
-
-    let status = 0;
-    let served = 0;
-    const res = {
-      writeHead(code) {
-        status = code;
-        return this;
-      },
-      end(chunk) {
-        if (Buffer.isBuffer(chunk)) served = chunk.length;
-        return this;
-      },
-    };
-    const started = Date.now();
-    await host.serveImageForTests({ url: `/dsh-image-generation/file/${encodeURIComponent(name)}` }, res, config);
-    const elapsed = Date.now() - started;
-    if (status !== 200) throw new Error(`the buried frame answered ${status} after ${elapsed}ms`);
-    if (served !== PNG.byteLength) throw new Error(`served ${served} bytes`);
-
-    if (elapsed > 2000) throw new Error(`the scan took ${elapsed}ms`);
-  } finally {
-    if (before === null) await rm(indexPath, { force: true });
-    else await writeFile(indexPath, before);
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 let registered;
-const registeredRoutes = [];
-const routeFor = (kind, path) => registeredRoutes.find((entry) => entry.kind === kind && entry.path === path);
-let registeredRoute;
 const fakeCtx = {
   effect: (fn) => fn(),
-  inject: (names, fn) => {
-    if (names.includes('webServer')) fn({ webServer: { register: (route) => { registeredRoutes.push(route); registeredRoute = route; return () => {}; } } });
-  },
   tools: { register: (definition) => ((registered = definition), () => {}) },
 };
-await check('the records route clears the index, and only for a real confirmation', async () => {
 
-  host.apply(fakeCtx, host.Config({ secret: 'sk-test' }));
-  const records = routeFor('exact', '/dsh-image-generation/records');
-  if (!records) throw new Error('the records route is not registered');
-
-  const call = async (method, headers) => {
-    let status = 0;
-    let body = '';
-    const res = {
-      writeHead(code) {
-        status = code;
-        return this;
-      },
-      end(chunk) {
-        body = String(chunk ?? '');
-        return this;
-      },
-    };
-    await records.handler({ method, headers }, res);
-    return { status, body };
-  };
-
-  const wrongMethod = await call('GET', { 'x-dsh-image-generation-action': 'clear-records' });
-  if (wrongMethod.status !== 405) throw new Error(`GET answered ${wrongMethod.status}`);
-  const noHeader = await call('POST', {});
-  if (noHeader.status !== 400) throw new Error(`a POST without the header answered ${noHeader.status}`);
-  const wrongHeader = await call('POST', { 'x-dsh-image-generation-action': 'nope' });
-  if (wrongHeader.status !== 400) throw new Error(`a wrong action header answered ${wrongHeader.status}`);
-
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-records-'));
-  const written = join(dir, '2026-10-07T14-35-58-692-kept.png');
-  await writeFile(written, PNG);
-  host.rememberFileForTests(written);
-  if (!existsSync(host.indexPathForTests())) throw new Error('the seeded record was not persisted');
-
-  const cleared = await call('POST', { 'x-dsh-image-generation-action': 'clear-records' });
-  if (cleared.status !== 200) throw new Error(`the clear answered ${cleared.status}`);
-  const payload = JSON.parse(cleared.body);
-  if (!(payload.cleared >= 1)) throw new Error(`cleared ${payload.cleared} records`);
-  if (existsSync(host.indexPathForTests())) throw new Error('the index file survived the clear');
-
-  if (!existsSync(written)) throw new Error('the image file was deleted');
-  await rm(dir, { recursive: true, force: true });
+await check('the tool works without a web server, file index or records service', () => {
+  host.apply(fakeCtx, host.Config({}));
+  assert.deepEqual(host.inject, ['tools']);
+  for (const key of ['IMAGE_ROUTE', 'RECORDS_ROUTE', 'clearServedIndex', 'backfillIndexFrom', 'serveImageForTests']) {
+    assert.ok(!(key in host), key);
+  }
+  const image = registered.output.schema.properties.images.items;
+  assert.deepEqual(Object.keys(image.properties).sort(), ['bytes', 'index', 'mime', 'path', 'revisedPrompt']);
+  assert.deepEqual([...image.required].sort(), ['bytes', 'index', 'mime', 'path']);
 });
 
 await check('generate_image registers the thirteen requested parameters', () => {
@@ -972,18 +797,6 @@ await check('quality is a five-step enum with no auto rung', () => {
   if (values.join(',') !== 'low,medium,high,xhigh,max') throw new Error(values.join(','));
 });
 
-await check('both routes are registered, and the image one is a prefix GET', () => {
-
-  registeredRoute = routeFor('prefix', '/dsh-image-generation/file');
-  if (!registeredRoute) {
-    throw new Error(`no image route among ${registeredRoutes.map((entry) => `${entry.kind} ${entry.path}`).join(', ')}`);
-  }
-  if (registeredRoute.kind !== 'prefix') throw new Error(registeredRoute.kind);
-  const records = routeFor('exact', '/dsh-image-generation/records');
-  if (!records) throw new Error('the records route is not registered');
-  if (typeof records.handler !== 'function') throw new Error('the records route has no handler');
-});
-
 await check('a missing API key fails before any request leaves', async () => {
   host.apply(fakeCtx, host.Config({ secret: '' }));
   const message = await registered.execute({ prompt: 'a corgi' }, { signal: new AbortController().signal }).then(
@@ -1042,7 +855,6 @@ await check('the manifest only names packages and versions this DSH release actu
     }
     return null;
   };
-  const require = createRequire(import.meta.url);
   const semver = (() => {
     for (const root of packageRoots) {
       try {

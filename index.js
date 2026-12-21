@@ -1,7 +1,7 @@
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute, join, normalize, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -39,8 +39,6 @@ export const Config = z.object({
   sendsComplexity: z.boolean().default(true).volatile(),
 });
 
-export const IMAGE_ROUTE = '/dsh-image-generation/file';
-const ROUTE_SEGMENT = `${IMAGE_ROUTE}/`;
 const DEFAULT_OUTPUT_DIR = fileURLToPath(new URL('./assets/', import.meta.url));
 
 const BACKGROUNDS = ['auto', 'transparent', 'opaque'];
@@ -84,6 +82,7 @@ export function inspectSize(value, limits = {}) {
   if (!match) return { ok: false, reason: 'format' };
   const width = Number(match[1]);
   const height = Number(match[2]);
+  if (!width || !height) return { ok: false, reason: 'format' };
   const sized = { width, height };
   if (width % SIZE_STEP !== 0 || height % SIZE_STEP !== 0) return { ok: false, reason: 'step', ...sized };
   const long = Math.max(width, height);
@@ -165,7 +164,7 @@ function effectiveConfig(config) {
     count: Number(raw.count ?? 1),
     outputFormat: String(raw.outputFormat ?? 'png').trim(),
     outputCompression: Number(raw.outputCompression ?? 100),
-    moderation: String(raw.moderation ?? 'auto').trim(),
+    moderation: String(raw.moderation ?? 'auto').trim().toLowerCase() || 'auto',
     background: String(raw.background ?? 'auto').trim(),
     complexity: String(raw.complexity ?? 'auto').trim().toLowerCase() || 'auto',
     safetyIdentifier: String(raw.safetyIdentifier ?? '').trim(),
@@ -249,15 +248,13 @@ export function outputDirOf(config) {
 
 function normalizeSourcePaths(value) {
   if (value === undefined || value === null || value === '') return [];
-  const list = Array.isArray(value) ? value : [value];
+  // Arrays are already delimited. A semicolon can be part of an actual filename.
+  const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[\n;]+/) : [];
   const paths = [];
   for (const entry of list) {
     if (typeof entry !== 'string') continue;
-    for (const piece of entry.split(/[\n;]+/)) {
-      const trimmed = piece.trim();
-      if (!trimmed) continue;
-      if (!paths.includes(trimmed)) paths.push(trimmed);
-    }
+    const trimmed = entry.trim();
+    if (trimmed && !paths.includes(trimmed)) paths.push(trimmed);
   }
   return paths;
 }
@@ -316,63 +313,63 @@ function safeFileName(name) {
   return cleaned || 'image.png';
 }
 
-async function readSourceImages(paths) {
+async function readEditInput(raw, cwd, label) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) fail(`${label} needs a file path.`);
+  const path = resolve(cwd ?? process.cwd(), value);
+  let info;
+  try {
+    info = await stat(path);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') fail(`${label} not found: ${path}`);
+    throw error;
+  }
+  if (!info.isFile()) fail(`${label} is not a file: ${path}`);
+  if (!info.size) fail(`${label} is empty: ${path}`);
+  if (info.size > MAX_SOURCE_BYTES) fail(`${label} exceeds ${MAX_SOURCE_BYTES / 1024 / 1024}MB: ${path}`);
+  const bytes = await readFile(path);
+  if (bytes.length > MAX_SOURCE_BYTES) fail(`${label} exceeds ${MAX_SOURCE_BYTES / 1024 / 1024}MB: ${path}`);
+  return { path, bytes, name: safeFileName(path) };
+}
+
+async function readSourceImages(paths, cwd) {
   if (!Array.isArray(paths) || paths.length === 0) return [];
   if (paths.length > MAX_SOURCE_IMAGES) {
     fail(`An edit takes at most ${MAX_SOURCE_IMAGES} source images; ${paths.length} were given.`);
   }
   const sources = [];
   for (const entry of paths) {
-    const raw = typeof entry === 'string' ? entry.trim() : '';
-    if (!raw) fail('A source image path was empty.');
-    const filePath = resolve(raw);
-
-    let info;
-    try {
-      info = await stat(filePath);
-    } catch {
-      fail(`Source image not found: ${filePath}`);
-    }
-    if (!info.isFile()) fail(`Source image is not a file: ${filePath}`);
-    if (info.size === 0) fail(`Source image is empty: ${filePath}`);
-    if (info.size > MAX_SOURCE_BYTES) {
-      fail(`Source image exceeds ${MAX_SOURCE_BYTES / 1024 / 1024}MB: ${filePath}`);
-    }
-    const bytes = await readFile(filePath);
-
+    const { bytes, name, path } = await readEditInput(entry, cwd, 'Source image');
     const sniffed = sniffImage(bytes);
-    if (!sniffed) {
-      fail(`Source image is not a PNG, JPEG, WebP, or GIF: ${filePath}`);
-    }
-    sources.push({ bytes, name: safeFileName(basename(filePath)), mime: sniffed.mime });
+    if (!sniffed) fail(`Source image is not a PNG, JPEG, WebP, or GIF: ${path}`);
+    sources.push({ bytes, name, mime: sniffed.mime });
   }
   return sources;
 }
 
 function pngHeader(bytes) {
   if (sniffImage(bytes)?.format !== 'png' || bytes.byteLength < 33) return null;
+  if (bytes.readUInt32BE(8) !== 13 || bytes.toString('latin1', 12, 16) !== 'IHDR') return null;
   const width = bytes.readUInt32BE(16);
   const height = bytes.readUInt32BE(20);
-  const bitDepth = bytes[24];
+  if (!width || !height || width > 0x7fffffff || height > 0x7fffffff) return null;
   const colorType = bytes[25];
-
   let hasTransparencyChunk = false;
-  let offset = 8;
+  let hasData = false;
+  let offset = 33;
   while (offset + 12 <= bytes.byteLength) {
     const length = bytes.readUInt32BE(offset);
+    if (length > bytes.byteLength - offset - 12) return null;
     const type = bytes.toString('latin1', offset + 4, offset + 8);
-    if (type === 'tRNS') {
-      hasTransparencyChunk = true;
-      break;
+    if (type === 'tRNS' && !hasData && length > 0) hasTransparencyChunk = true;
+    if (type === 'IDAT' && length > 0) hasData = true;
+    if (type === 'IEND') {
+      if (length || !hasData) return null;
+      return { width, height, hasAlpha: colorType === 4 || colorType === 6, hasTransparencyChunk };
     }
-    if (type === 'IEND') break;
-
-    if (length > bytes.byteLength - offset - 12) break;
     offset += 12 + length;
   }
-
-  const hasAlphaChannel = colorType === 4 || colorType === 6;
-  return { width, height, bitDepth, colorType, hasAlpha: hasAlphaChannel || hasTransparencyChunk };
+  return null;
 }
 
 function imageDimensions(bytes) {
@@ -408,7 +405,7 @@ function imageDimensions(bytes) {
       return null;
     }
 
-    if (sniffed?.format === 'webp' && bytes.byteLength >= 30) {
+    if (sniffed?.format === 'webp' && bytes.byteLength >= 25) {
       const chunk = bytes.toString('latin1', 12, 16);
       if (chunk === 'VP8X') {
         return { width: 1 + bytes.readUIntLE(24, 3), height: 1 + bytes.readUIntLE(27, 3) };
@@ -427,39 +424,27 @@ function imageDimensions(bytes) {
   return null;
 }
 
-async function readMarkup(path, firstSource) {
-  const raw = typeof path === 'string' ? path.trim() : '';
-  if (!raw) fail('A markup overlay needs a file path.');
-  const filePath = resolve(raw);
-
-  let info;
-  try {
-    info = await stat(filePath);
-  } catch {
-    fail(`Markup overlay not found: ${filePath}`);
-  }
-  if (!info.isFile()) fail(`Markup overlay is not a file: ${filePath}`);
-  if (info.size === 0) fail(`Markup overlay is empty: ${filePath}`);
-  if (info.size > MAX_SOURCE_BYTES) {
-    fail(`Markup overlay exceeds ${MAX_SOURCE_BYTES / 1024 / 1024}MB: ${filePath}`);
-  }
-  const bytes = await readFile(filePath);
-
+async function readOverlay(raw, firstSource, cwd, kind) {
+  const isMask = kind === 'mask';
+  const label = isMask ? 'Mask' : 'Markup overlay';
+  const { path, name, bytes } = await readEditInput(raw, cwd, label);
   const header = pngHeader(bytes);
-  if (!header) fail(`A markup overlay must be a PNG: ${filePath}`);
-
-  if (!header.hasAlpha) fail(`A markup overlay must keep an alpha channel; ${filePath} has none, so it would hide the image under it.`);
-  if (header.width * header.height > MAX_MARKUP_PIXELS) {
-    fail(`A markup overlay can cover at most ${MAX_MARKUP_PIXELS} pixels; ${filePath} is ${header.width}x${header.height}.`);
+  if (!header) fail(`${label} must be a PNG: ${path}`);
+  // A color-key/palette transparency hint isn't a per-pixel alpha channel for a mask.
+  if (!header.hasAlpha && (isMask || !header.hasTransparencyChunk)) fail(`${label} must have an alpha channel: ${path}`);
+  if (!isMask && header.width * header.height > MAX_MARKUP_PIXELS) {
+    fail(`A markup overlay can cover at most ${MAX_MARKUP_PIXELS} pixels; ${path} is ${header.width}x${header.height}.`);
   }
-
   const base = imageDimensions(firstSource?.bytes ?? Buffer.alloc(0));
-  if (base && (base.width !== header.width || base.height !== header.height)) {
-    fail(
-      `A markup overlay must match the first source image: ${filePath} is ${header.width}x${header.height}, the source is ${base.width}x${base.height}.`,
-    );
+  if (!base?.width || !base.height) fail(`Cannot determine source image dimensions for ${kind}: ${firstSource?.name ?? path}`);
+  if (base.width !== header.width || base.height !== header.height) {
+    fail(`${label} must match the first source image: ${path} is ${header.width}x${header.height}, the source is ${base.width}x${base.height}.`);
   }
-  return { bytes, name: safeFileName(basename(filePath)), mime: 'image/png', width: header.width, height: header.height };
+  return { bytes, name, mime: 'image/png', width: header.width, height: header.height };
+}
+
+function readMarkup(path, firstSource, cwd) {
+  return readOverlay(path, firstSource, cwd, 'markup');
 }
 
 function filePart(chunks, boundary, partName, part, label) {
@@ -516,18 +501,16 @@ function encodeMultipart(fields, sources, mask, markup) {
 
 function apiError(body, status) {
   const error = body?.error;
-  if (typeof error === 'string' && error) return `Image API answered HTTP ${status}: ${error}`;
-  const message = error?.message ?? body?.message;
-  if (typeof message === 'string' && message) {
-    const code = error?.code;
-    const detail = typeof code === 'string' && code ? `${message} (${code})` : message;
-    return `Image API answered HTTP ${status}: ${detail}`;
-  }
-  return `Image API answered HTTP ${status}`;
+  const message = [error, error?.message, error?.detail, body?.message, body?.detail, body]
+    .find((value) => typeof value === 'string' && value.trim());
+  const code = error?.code ?? body?.code;
+  const hasCode = (typeof code === 'string' && code.trim()) || Number.isFinite(code);
+  const detail = [message && printableHead(message.trim(), 1200), hasCode && `(${printableHead(code, 100)})`].filter(Boolean).join(' ');
+  return `Image API answered HTTP ${status}${detail ? `: ${detail}` : ''}`;
 }
 
 function printableHead(text, max) {
-  return [...String(text).slice(0, max)].map((char) => (/[\t\n\r\x20-\x7e]/.test(char) ? char : '·')).join('');
+  return String(text).slice(0, max).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]/gu, '·');
 }
 
 const IMAGE_SIGNATURES = [
@@ -551,26 +534,36 @@ function sniffImage(bytes) {
 
 function sniffSvg(bytes) {
   if (bytes.byteLength < 5 || bytes.includes(0x00)) return null;
-  const head = bytes.subarray(0, 8192).toString('utf8').replace(/^\uFEFF/, '').trimStart();
-  if (!head.startsWith('<')) return null;
-  if (!/<svg[\s>]/i.test(head)) return null;
+  let head = bytes.subarray(0, 8192).toString('utf8').trimStart();
+  // Skip the prolog one item at a time. Inline SVG inside HTML is not an SVG file.
+  const prolog = /^(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE\s+svg\b[^>]*>)/i;
+  for (let match; (match = prolog.exec(head));) head = head.slice(match[0].length).trimStart();
+  if (!/^<svg(?:\s|\/?>)/i.test(head)) return null;
   return { format: 'svg', mime: 'image/svg+xml' };
 }
 
 export function decodeImage(base64, label) {
-  const text = String(base64 ?? '').replace(/\s+/g, '');
-  if (!text) fail(`${label} arrived without base64 data. Try again, or switch the gateway model.`);
+  const text = typeof base64 === 'string' ? base64.replace(/\s+/g, '') : '';
+  if (!text) fail(`${label} arrived without base64 data.`);
 
   if (text.length > MAX_BASE64_CHARS) {
     fail(`${label} is ${text.length} base64 characters, far past the ${MAX_IMAGE_BYTES / 1024 / 1024}MB this plugin will write.`);
   }
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(text)) fail(`${label} is not valid base64; the gateway answered in an unexpected encoding.`);
+  if (text.length % 4 === 1 || (text.endsWith('=') && text.length % 4 !== 0) || !/^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
+    fail(`${label} is not valid base64; the gateway answered in an unexpected encoding.`);
+  }
   const bytes = Buffer.from(text, 'base64');
   if (bytes.byteLength === 0) fail(`${label} decoded to zero bytes.`);
   if (bytes.byteLength > MAX_IMAGE_BYTES) fail(`${label} exceeds ${MAX_IMAGE_BYTES / 1024 / 1024}MB.`);
   const sniffed = sniffImage(bytes) ?? sniffSvg(bytes);
   if (!sniffed) {
     fail(`${label} did not decode to a PNG, JPEG, WebP, GIF, or SVG; the first bytes were ${printableHead(bytes.subarray(0, 16).toString('latin1'), 16)}.`);
+  }
+  if ((sniffed.format === 'png' && !pngHeader(bytes)) ||
+      (sniffed.format === 'gif' && (bytes.length < 14 || !/^GIF8[79]a/.test(bytes.toString('latin1', 0, 6)))) ||
+      (sniffed.format === 'jpeg' && bytes.length < 12) ||
+      (sniffed.format === 'webp' && bytes.length < 20)) {
+    fail(`${label} contains an incomplete or invalid ${sniffed.format.toUpperCase()} image.`);
   }
   return { bytes, ...sniffed };
 }
@@ -598,25 +591,27 @@ function parseRetryAfter(headers) {
 }
 
 async function postGeneration(url, apiKey, payload, signal) {
+  let response;
   try {
-    const response = await fetch(url, {
+    response = await fetch(url, {
       method: 'POST',
       headers: { authorization: `Bearer ${apiKey}`, 'content-type': payload.contentType },
       body: payload.body,
       signal,
     });
-    const text = await response.text();
-    let parsed = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-
-    }
-    return { ok: response.ok, status: response.status, body: parsed, text, retryAfter: parseRetryAfter(response.headers) };
   } catch (error) {
-
     return { ok: false, status: 0, body: null, text: String(error?.message ?? error), transport: true };
   }
+  // A broken response body is not a safe reason to replay a potentially billable POST.
+  let text;
+  try {
+    text = await response.text();
+  } catch {
+    return { ok: false, status: response.status, bodyError: true };
+  }
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch { /* Preserve non-JSON diagnostics. */ }
+  return { ok: response.ok, status: response.status, body: parsed, text: parsed == null ? text : '', retryAfter: parseRetryAfter(response.headers) };
 }
 
 async function callImageApi(config, payload, signal) {
@@ -624,52 +619,63 @@ async function callImageApi(config, payload, signal) {
   if (!config.secret) fail('No API key is configured. Set it in Settings, Image generation.');
 
   if (signal?.aborted) {
-    fail('This call was cancelled before the request was sent, so no generation was started.');
+    throw new DOMException('This call was cancelled before the request was sent, so no generation was started.', 'AbortError');
   }
 
   const base = config.apiUrl.replace(/\/+$/, '');
   const url = `${base}${payload.endpoint}`;
-  const timeoutMs = Math.max(30, config.requestTimeoutSec || 600) * 1000;
-  const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  // Gateway and transport errors may echo the endpoint or Authorization header. Do not put
+  // the configured key or bearer credentials into a durable tool/result.
+  const rejectResponse = (message) => fail(message.replace(/\bBearer\s+[^\s,;"']+/gi, 'Bearer [redacted]')
+    .replaceAll(config.secret, '[redacted]'));
+  const timeoutMs = Math.min(2147483647, Math.round(Math.max(30, config.requestTimeoutSec || 600) * 1000));
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const attemptSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const checkStopped = () => {
+    if (!attemptSignal.aborted) return;
+    if (timeoutSignal.aborted && attemptSignal.reason === timeoutSignal.reason) {
+      throw new DOMException(`Image generation timed out after ${timeoutMs / 1000} seconds.`, 'TimeoutError');
+    }
+    throw new DOMException('Image generation was cancelled.', 'AbortError');
+  };
 
   let last = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
 
-    if (attempt > 1 && signal?.aborted) break;
+    checkStopped();
     const result = await postGeneration(url, config.secret, payload, attemptSignal);
+    checkStopped();
+    if (result.bodyError) {
+      rejectResponse(`Image API answered HTTP ${result.status}, but the response body could not be read. Check the provider before retrying; the request may have completed.`);
+    }
     last = result;
 
     if (result.ok) {
 
-      if (result.body?.error) fail(apiError(result.body, result.status));
+      if (result.body?.error) rejectResponse(apiError(result.body, result.status));
       if (result.body === null) {
-        fail(`Image API answered HTTP ${result.status} with a non-JSON body: ${printableHead(result.text, 300)}`);
+        rejectResponse(`Image API answered HTTP ${result.status} with a non-JSON body: ${printableHead(result.text, 300)}`);
       }
-      if (!Array.isArray(result.body.data)) {
-        fail(`Image API returned no data array. Response head: ${printableHead(result.text, 300)}`);
-      }
+      if (!Array.isArray(result.body.data)) rejectResponse(`Image API returned no data array. ${apiError(result.body, result.status)}`);
+      if (!result.body.data.length) rejectResponse(`Image API returned no images. ${apiError(result.body, result.status)}`);
+      if (result.body.data.length > 10) fail('Image API returned more than 10 images in one batch.');
       return { data: result.body.data, usage: result.body.usage ?? null };
     }
 
     const retryable = result.transport || RETRYABLE_STATUS.has(result.status);
     if (!retryable || attempt === MAX_ATTEMPTS) break;
-    if (signal?.aborted) break;
-
     const wait = result.retryAfter ?? 400 * 3 ** (attempt - 1);
-    await new Promise((resolve) => setTimeout(resolve, wait));
+    try {
+      await delay(wait, undefined, { signal: attemptSignal });
+    } catch (error) {
+      checkStopped();
+      throw error;
+    }
   }
 
-  if (signal?.aborted) {
-    fail('Image generation was cancelled before the endpoint answered.');
-  }
-  if (last.transport) fail(`Could not reach the image endpoint at ${url}: ${last.text}`);
-  fail(apiError(last.body ?? last.text, last.status));
+  if (last.transport) rejectResponse(`Could not reach the image endpoint: ${last.text}`);
+  rejectResponse(apiError(last.body ?? last.text, last.status));
 }
-
-const servedFiles = new Map();
-const SERVED_FILE_LIMIT = 500;
-
-let servedIndexOrder = [];
 
 export function resolveOutputDir(config, location, workspace) {
   const requested = String(location ?? '').trim();
@@ -705,48 +711,62 @@ export function applyNamePattern(pattern, { prompt, index }) {
   return RESERVED_DEVICE_NAME.test(safe) ? `${safe}-image` : safe;
 }
 
-const NAME_COLLISION = new Set(['EEXIST', 'EACCES']);
-
-async function writeExclusive(dir, stem, extension, bytes) {
+async function writeExclusive(dir, stem, extension, bytes, signal) {
   for (let attempt = 1; attempt <= MAX_NAME_ATTEMPTS; attempt += 1) {
+    signal?.throwIfAborted();
     const name = attempt === 1 ? stem : `${stem}-${attempt}`;
     const filePath = join(dir, `${name}.${extension}`);
     try {
       await writeFile(filePath, bytes, { flag: 'wx' });
       return filePath;
     } catch (error) {
-      if (!NAME_COLLISION.has(error?.code)) throw error;
+      if (error?.code !== 'EEXIST') throw error;
     }
   }
   return fail(`Could not find a free file name for "${stem}" after ${MAX_NAME_ATTEMPTS} attempts in ${dir}.`);
 }
 
-async function persistImages(config, data, prompt, outputDir) {
-  await mkdir(outputDir, { recursive: true });
-
-  const images = [];
+async function persistImages(config, data, prompt, outputDir, signal) {
+  // Decode every item before creating a directory or writing file 1. A malformed later
+  // item must not leave a misleading partial success behind.
+  const decoded = [];
   for (const [index, item] of data.entries()) {
     const label = `Image ${index + 1}`;
     const { bytes, format, mime } = decodeImage(item?.b64_json ?? item?.b64Json, label);
-
-    const extension = EXTENSION_BY_FORMAT[format] ?? EXTENSION_BY_FORMAT[config.outputFormat] ?? 'png';
-
     const stem = applyNamePattern(config.fileNameFormat, { prompt, index: index + 1 });
-    const filePath = await writeExclusive(outputDir, stem, extension, bytes);
-
-    rememberFile(filePath);
     const revised = typeof item?.revised_prompt === 'string' && item.revised_prompt ? item.revised_prompt : undefined;
-
-    images.push({
-      index: index + 1,
-      path: filePath,
-      url: `${IMAGE_ROUTE}/${encodeURIComponent(basename(filePath))}`,
-      bytes: bytes.byteLength,
-      mime,
-      ...(revised === undefined ? {} : { revisedPrompt: revised }),
-    });
+    decoded.push({ bytes, format, stem, revised, mime });
   }
-  return images;
+
+  const images = [];
+  try {
+    signal?.throwIfAborted();
+    await mkdir(outputDir, { recursive: true });
+    for (const [index, item] of decoded.entries()) {
+      // Finish the current file intact, then stop before starting another one.
+      const filePath = await writeExclusive(outputDir, item.stem, EXTENSION_BY_FORMAT[item.format], item.bytes, signal);
+      images.push({
+        index: index + 1,
+        path: filePath,
+        bytes: item.bytes.byteLength,
+        mime: item.mime,
+        ...(item.revised === undefined ? {} : { revisedPrompt: item.revised }),
+      });
+    }
+    signal?.throwIfAborted();
+  } catch (error) {
+    const saved = images.map((image) => image.path).join('\n');
+    if (signal?.aborted && error === signal.reason) {
+      const details = saved ? ` Saved ${images.length} of ${decoded.length} images.\nSaved paths:\n${saved}` : '';
+      const timeout = signal.reason?.name === 'TimeoutError';
+      throw new DOMException(`${timeout ? 'Image generation timed out during saving.' : 'Image generation was cancelled during saving.'}${details}`,
+        timeout ? 'TimeoutError' : 'AbortError');
+    }
+    const prefix = `Image save failed. Saved ${images.length} of ${decoded.length} images.`;
+    throw new Error(`${prefix} ${error?.message ?? error}${saved ? `\nSaved paths:\n${saved}` : ''}`, { cause: error });
+  }
+  const format = decoded.every((item) => item.format === decoded[0].format) ? decoded[0].format : 'mixed';
+  return { images, format };
 }
 
 async function generate(params, config, exec) {
@@ -769,9 +789,8 @@ async function generate(params, config, exec) {
   const frameDurationMs = format === 'gif' ? normalizeFrameDuration(params.frameDurationMs) : null;
 
   const sizeLimits = format === 'gif' ? { ...config, minPixels: 0 } : config;
-  const requested = String(params.resolution ?? '').trim();
-  const configuredDefault = config.defaultResolution === 'auto' ? 'auto' : parseSize(config.defaultResolution, sizeLimits);
-  const size = !requested || requested === 'auto' ? configuredDefault : parseSize(requested, sizeLimits);
+  const requested = String(params.resolution ?? config.defaultResolution).trim();
+  const size = requested.toLowerCase() === 'auto' ? 'auto' : parseSize(requested, sizeLimits);
 
   const askedQuality = String(params.quality ?? '').trim().toLowerCase();
   if (askedQuality && !QUALITIES.includes(askedQuality)) {
@@ -782,29 +801,29 @@ async function generate(params, config, exec) {
   const background = normalizeBackground(params.background, config, format);
   const workspace = exec?.agent?.session?.header?.cwd;
 
-  rememberWorkspace(workspace);
   const outputDir = resolveOutputDir(config, params.location, workspace);
 
-  const sourcePaths = normalizeSourcePaths(params.images ?? params.image);
+  const input = params.images ?? params.image;
+  if (input != null && !Array.isArray(input) && typeof input !== 'string') fail('Expected source image paths.');
+  if (Array.isArray(input) && input.some((value) => typeof value !== 'string' || !value.trim())) {
+    fail('Each source image must have a non-empty file path.');
+  }
+  const sourcePaths = normalizeSourcePaths(input);
+  if (typeof input === 'string' && input && !sourcePaths.length) fail('A source image path was empty.');
 
-  const sources = await readSourceImages(sourcePaths);
-  if (format === 'svg' && sources.length > 0) {
+  if (format === 'svg' && sourcePaths.length > 0) {
     fail('SVG output comes from the generation endpoint only; drop images or pick png, jpeg, webp, or gif.');
   }
-  const mask = params.mask ? (await readSourceImages([params.mask]))[0] : null;
-  if (mask && sources.length !== 1) {
-    fail(`A mask applies to exactly one source image; ${sources.length} were given.`);
+  if (params.mask && params.markup) fail('A markup overlay and a mask cannot be combined; pick one way to point at the change.');
+  if (params.mask && sourcePaths.length !== 1) {
+    fail(`A mask applies to exactly one source image; ${sourcePaths.length} were given.`);
   }
-  if (mask && format === 'gif') {
-    fail('GIF output cannot carry a mask; describe the change in the prompt instead.');
-  }
+  if (params.mask && format === 'gif') fail('GIF output cannot carry a mask; describe the change in the prompt instead.');
+  if (params.markup && !sourcePaths.length) fail('A markup overlay edits the first source image; pass it in images as well.');
 
-  let markup = null;
-  if (params.markup) {
-    if (mask) fail('A markup overlay and a mask cannot be combined; pick one way to point at the change.');
-    if (sources.length === 0) fail('A markup overlay edits the first source image; pass it in images as well.');
-    markup = await readMarkup(params.markup, sources[0]);
-  }
+  const sources = await readSourceImages(sourcePaths, workspace);
+  const mask = params.mask ? await readOverlay(params.mask, sources[0], workspace, 'mask') : null;
+  const markup = params.markup ? await readMarkup(params.markup, sources[0], workspace) : null;
 
   const options = { format, complexity, frames, frameDurationMs };
 
@@ -819,8 +838,8 @@ async function generate(params, config, exec) {
         return { endpoint: '/images/generations', body, contentType: 'application/json' };
       })();
 
-  const { data, usage } = await callImageApi(config, payload, exec.signal);
-  const images = await persistImages(config, data, prompt, outputDir);
+  const { data, usage } = await callImageApi(config, payload, exec?.signal);
+  const { images, format: reportedFormat } = await persistImages(config, data, prompt, outputDir, exec?.signal);
 
   return {
     images,
@@ -829,13 +848,13 @@ async function generate(params, config, exec) {
     size,
     quality,
     background,
-    format,
+    format: reportedFormat,
     requested: count,
     returned: images.length,
     ...(complexity !== 'auto' && config.sendsComplexity ? { complexity } : {}),
-    ...(format === 'gif' ? { frames, frameDurationMs } : {}),
+    ...(format === 'gif' && reportedFormat === 'gif' ? { frames, frameDurationMs } : {}),
 
-    ...(Number.isFinite(usage?.total_tokens) ? { usageTokens: usage.total_tokens } : {}),
+    ...(Number.isSafeInteger(usage?.total_tokens) ? { usageTokens: usage.total_tokens } : {}),
   };
 }
 
@@ -867,315 +886,12 @@ const decodeMeta = (value) => {
   }
 };
 
-const contentType = (fileName) => {
-  const lower = String(fileName ?? '').toLowerCase();
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.svg')) return 'image/svg+xml';
-  return 'image/png';
-};
-
-function responseHeadersFor(fileName, bytes) {
-  const type = contentType(fileName);
-  const headers = {
-    'content-type': type,
-    'content-length': String(bytes.byteLength),
-    'cache-control': 'private, max-age=31536000, immutable',
-    'x-content-type-options': 'nosniff',
-  };
-  if (type === 'image/svg+xml') {
-    headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
-  }
-  return headers;
-}
-
-const SERVED_INDEX_LIMIT = 2000;
-
-function servedIndexPath() {
-  return join(DEFAULT_OUTPUT_DIR, 'served-index.json');
-}
-
-function readServedIndex() {
-  try {
-    const raw = readFileSync(servedIndexPath(), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
-    return Object.entries(parsed)
-      .filter(([name, target]) => typeof name === 'string' && typeof target === 'string')
-      .slice(-SERVED_INDEX_LIMIT);
-  } catch {
-
-    return [];
-  }
-}
-
-function writeServedIndex(entries) {
-  try {
-    mkdirSync(DEFAULT_OUTPUT_DIR, { recursive: true });
-    const record = {};
-    for (const [name, target] of entries.slice(-SERVED_INDEX_LIMIT)) record[name] = target;
-    writeFileSync(servedIndexPath(), `${JSON.stringify(record, null, 0)}\n`, 'utf8');
-  } catch {
-
-  }
-}
-
-const BACKFILL_MAX_DEPTH = 3;
-const BACKFILL_MAX_FILES = 500;
-
-async function backfillIndexFrom(root) {
-  if (!root || typeof root !== 'string') return 0;
-  const found = new Map();
-  const queue = [{ dir: root, depth: 0 }];
-  while (queue.length > 0 && found.size < BACKFILL_MAX_FILES) {
-    const { dir, depth } = queue.shift();
-    let entries;
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (found.size >= BACKFILL_MAX_FILES) break;
-      const target = join(dir, entry.name);
-      if (entry.isDirectory()) {
-
-        if (depth >= BACKFILL_MAX_DEPTH) continue;
-        if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
-        queue.push({ dir: target, depth: depth + 1 });
-        continue;
-      }
-      if (!entry.isFile()) continue;
-
-      if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}-.+\.(png|jpe?g|webp|gif|svg)$/i.test(entry.name)) continue;
-      found.set(entry.name, target);
-    }
-  }
-  if (found.size === 0) return 0;
-  const known = new Map(readServedIndex());
-  let added = 0;
-  for (const [name, target] of found) {
-    if (known.has(name)) continue;
-    known.set(name, target);
-    added += 1;
-  }
-  if (added > 0) writeServedIndex([...known.entries()]);
-  return added;
-}
-
-function rememberFile(filePath) {
-  const name = basename(filePath);
-  const paths = servedFiles.get(name) ?? [];
-  const withoutDuplicate = paths.filter((candidate) => candidate !== filePath);
-  withoutDuplicate.push(filePath);
-  servedFiles.set(name, withoutDuplicate);
-  servedIndexOrder = servedIndexOrder.filter((candidate) => candidate !== filePath);
-  servedIndexOrder.push(filePath);
-  while (servedFiles.size > SERVED_FILE_LIMIT) {
-    servedFiles.delete(servedFiles.keys().next().value);
-  }
-  if (servedIndexOrder.length > SERVED_INDEX_LIMIT) servedIndexOrder = servedIndexOrder.slice(-SERVED_INDEX_LIMIT);
-  writeServedIndex(servedIndexOrder.map((entry) => [basename(entry), entry]));
-}
-
-function rememberedPaths(fileName) {
-  const live = [...(servedFiles.get(fileName) ?? [])].reverse();
-  const persisted = readServedIndex()
-    .filter(([name]) => name === fileName)
-    .map(([, target]) => target)
-    .reverse();
-  return [...new Set([...live, ...persisted])];
-}
-
-export function indexPathForTests() {
-  return servedIndexPath();
-}
-
-export function rememberWorkspaceForTests(cwd) {
-  rememberWorkspace(cwd);
-}
-
-export function serveImageForTests(req, res, config) {
-  return serveImage(req, res, config);
-}
-
-export function clearServedIndex() {
-  const before = readServedIndex().length + servedFiles.size;
-  servedFiles.clear();
-  servedIndexOrder = [];
-  let removed = false;
-  try {
-    rmSync(servedIndexPath(), { force: true });
-    removed = true;
-  } catch {
-    removed = false;
-  }
-  return { cleared: before, indexRemoved: removed };
-}
-
-export const RECORDS_ROUTE = '/dsh-image-generation/records';
-const RECORDS_HEADER = 'x-dsh-image-generation-action';
-
-async function handleRecords(req, res) {
-  const method = String(req.method ?? 'GET').toUpperCase();
-  if (method !== 'POST') {
-    res.writeHead(405, { 'content-type': 'application/json; charset=utf-8', allow: 'POST' }).end('{"error":"method not allowed"}');
-    return;
-  }
-  if (req.headers?.[RECORDS_HEADER] !== 'clear-records') {
-    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' }).end('{"error":"missing action header"}');
-    return;
-  }
-  try {
-    const result = clearServedIndex();
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(result));
-  } catch (error) {
-
-    res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' }).end(
-      JSON.stringify({ error: String(error?.message ?? error) }),
-    );
-  }
-}
-
-export function forgetInMemoryFilesForTests() {
-  servedFiles.clear();
-  servedIndexOrder = [];
-}
-
-export function rememberFileForTests(filePath) {
-  rememberFile(filePath);
-}
-
-const recentWorkspaces = new Set();
-const MAX_RECENT_WORKSPACES = 20;
-
-function rememberWorkspace(cwd) {
-  if (typeof cwd !== 'string' || !cwd) return;
-  recentWorkspaces.delete(cwd);
-  recentWorkspaces.add(cwd);
-  while (recentWorkspaces.size > MAX_RECENT_WORKSPACES) {
-    recentWorkspaces.delete(recentWorkspaces.values().next().value);
-  }
-}
-
-const WORKSPACE_SCAN_DEPTH = 2;
-const WORKSPACE_SCAN_LIMIT = 4000;
-
-const WORKSPACE_SCAN_BUDGET_MS = 60;
-const PLUGIN_FRAME_NAME = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}-.+\.(png|jpe?g|webp|gif|svg)$/i;
-
-const OUTPUT_HINT = /^(out|output|outputs|images?|frames?|shots?|assets|generated|exports?|png|webp)$/i;
-
-async function findByBasename(root, fileName) {
-  const deadline = Date.now() + WORKSPACE_SCAN_BUDGET_MS;
-  let level = [{ dir: root, depth: 0 }];
-  let seen = 0;
-  while (level.length > 0 && seen < WORKSPACE_SCAN_LIMIT && Date.now() < deadline) {
-    const next = [];
-    for (const { dir, depth } of level) {
-      if (Date.now() >= deadline) break;
-      let entries;
-      try {
-        entries = await readdir(dir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
-        seen += 1;
-        if (seen > WORKSPACE_SCAN_LIMIT) break;
-        if (entry.isFile()) {
-          if (entry.name === fileName) return join(dir, entry.name);
-          continue;
-        }
-        if (entry.isDirectory() && depth < WORKSPACE_SCAN_DEPTH && !entry.name.startsWith('.') && entry.name !== 'node_modules') {
-          next.push({ dir: join(dir, entry.name), depth: depth + 1, hinted: OUTPUT_HINT.test(entry.name) ? 0 : 1 });
-        }
-      }
-    }
-
-    next.sort((a, b) => a.hinted - b.hinted);
-    level = next;
-  }
-  return null;
-}
-
-async function serveImage(req, res, config) {
-
-  let fileName;
-  try {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    fileName = basename(decodeURIComponent(url.pathname.slice(ROUTE_SEGMENT.length)));
-  } catch {
-    res.writeHead(400).end('bad request');
-    return;
-  }
-  if (!fileName || fileName.includes('..')) {
-    res.writeHead(400).end('bad request');
-    return;
-  }
-
-  const workspaces = [...recentWorkspaces].reverse();
-  const roots = [...new Set([resolve(DEFAULT_OUTPUT_DIR), outputDirOf(config)])];
-
-  const remembered = rememberedPaths(fileName);
-
-  const scanBases = [...new Set([...roots, ...workspaces])];
-
-  const scanned = PLUGIN_FRAME_NAME.test(fileName) ? scanBases.map((dir) => resolve(dir, fileName)) : [];
-  for (const candidate of [...remembered, ...scanned]) {
-    if (!candidate) continue;
-    try {
-      const bytes = await readFile(candidate);
-
-      if (!remembered.includes(candidate)) rememberFile(candidate);
-      res.writeHead(200, responseHeadersFor(fileName, bytes));
-      res.end(bytes);
-      return;
-    } catch {
-      continue;
-    }
-  }
-
-  if (PLUGIN_FRAME_NAME.test(fileName)) {
-    for (const workspace of workspaces) {
-      const found = await findByBasename(workspace, fileName);
-      if (!found) continue;
-      try {
-        const bytes = await readFile(found);
-
-        rememberFile(found);
-        res.writeHead(200, responseHeadersFor(fileName, bytes));
-        res.end(bytes);
-        return;
-      } catch {
-        continue;
-      }
-    }
-  }
-  res.writeHead(404, { 'cache-control': 'no-store' }).end('not found');
-}
-
 export function apply(ctx, config) {
   const readConfig = () => effectiveConfig(config);
-
-  ctx.effect(() => ctx.inject(['webServer'], (scope) => scope.webServer.register({
-    kind: 'prefix',
-    path: IMAGE_ROUTE,
-    handler: (req, res) => serveImage(req, res, readConfig()),
-  })));
-
-  ctx.effect(() => ctx.inject(['webServer'], (scope) => scope.webServer.register({
-    kind: 'exact',
-    path: RECORDS_ROUTE,
-    handler: (req, res) => handleRecords(req, res),
-  })));
 
   ctx.effect(() => {
     const presets = presetSizes(readConfig());
 
-    const workspace = process.env.DSH_WORKSPACE || process.cwd();
-    backfillIndexFrom(workspace).catch(() => {});
     return ctx.tools.register(defineTool({
       name: 'generate_image',
       description: [
@@ -1184,7 +900,7 @@ export function apply(ctx, config) {
         'What it is good at: posters, knowledge cards, knowledge maps, infographics, charts, slides, UI mockups, and multi-panel sheets with correct text and real layout; photorealistic people, places, products, food, interiors, and everyday scenes; illustrations and plain scenes; and game or image assets such as sprites, sprite sheets, tilesets, icons, item and character art, textures, and UI elements, on a transparent background when the asset needs one.',
         'Use one call with count for variations of one image. Use separate calls when the frames or the content differ.',
         'A custom frame must satisfy the endpoint exactly: every side a multiple of 16, the longest edge within the cap, 655,360 to 8,294,400 pixels total, and a ratio no wider than 3:1.',
-        'Files land in the session workspace unless location points somewhere else. Settings, Image generation owns the endpoint, credentials, model, and output format. Resolution, quality, format, complexity, count, background, animation timing, location, and the source images are per-call arguments.',
+        'Files land in location, the configured output directory, or the session workspace, in that order. Settings, Image generation owns the endpoint, credentials, model, and output format. Resolution, quality, format, complexity, count, background, animation timing, location, and the source images are per-call arguments.',
         'Passing images turns this from a generation into an edit: the source pictures are sent to the endpoint as the basis of the result, and the prompt describes the change rather than the whole scene.',
         'GPT Image 2.6 adds three things worth reaching for: complexity for how much the model plans before it renders, markup for circling or annotating the exact spot to change, and gif or svg output for animated or vector assets. All three are model-side features, so a gateway that serves an older model will refuse them; the error names what it refused.',
       ].join(' '),
@@ -1238,7 +954,7 @@ export function apply(ctx, config) {
         location: {
           type: 'string',
           description:
-            'Where to write the files. Omit it to use the session workspace; a relative path resolves against the workspace, and an absolute path is taken as given. The directory is created when it does not exist. Point this at the project folder the images belong to rather than leaving loose files in the workspace root when a call belongs to one.',
+            'Where to write the files. Omit it to use the configured output directory or, if unset, the session workspace. A relative path resolves against the workspace, and an absolute path is taken as given. The directory is created when it does not exist. Point this at the project folder the images belong to rather than leaving loose files in the workspace root when a call belongs to one.',
         },
         images: {
           type: 'array',
@@ -1271,7 +987,6 @@ export function apply(ctx, config) {
                 properties: {
                   index: { type: 'integer', required: true },
                   path: { type: 'string', required: true },
-                  url: { type: 'string', required: true },
                   bytes: { type: 'integer', required: true },
                   mime: { type: 'string', required: true },
                   revisedPrompt: { type: 'string' },
@@ -1294,6 +1009,7 @@ export function apply(ctx, config) {
         },
         render: (_args, value) => [{ type: 'text', text: toolText(value) }],
         presentationMeta: (_args, value) => ({
+          previewVersion: 2,
           title: `Generated ${value.returned} image${value.returned === 1 ? '' : 's'}`,
           summary: [
             value.model,
@@ -1307,11 +1023,9 @@ export function apply(ctx, config) {
             .filter(Boolean)
             .join(' · '),
           savedTo: value.savedTo,
-          images: value.images.map((image) => ({
-            url: image.url,
-            path: image.path,
-            bytes: image.bytes,
-          })),
+          size: value.size,
+          format: value.format,
+          images: value.images.map(({ path, bytes, mime }) => ({ path, bytes, mime })),
         }),
       },
       presentCall: (args) => ({
@@ -1323,7 +1037,10 @@ export function apply(ctx, config) {
         if (result.isError) return undefined;
         const meta = decodeMeta(result.meta);
         if (!meta || !Array.isArray(meta.images)) return undefined;
-        const lines = meta.images.map((image) => `${image.path} (${Math.round(image.bytes / 1024)} KB)`);
+        const lines = meta.images.flatMap((image) => {
+          if (typeof image?.path !== 'string' || !image.path) return [];
+          return [Number.isFinite(image.bytes) ? `${image.path} (${Math.round(image.bytes / 1024)} KB)` : image.path];
+        });
         const heading = meta.savedTo ? `${meta.summary} · written to ${meta.savedTo}` : meta.summary;
         return {
           card: 'generic',
@@ -1338,10 +1055,8 @@ export function apply(ctx, config) {
 
 export {
   BACKGROUNDS,
-  backfillIndexFrom,
   buildBody,
   buildEditForm,
-  contentType,
   effectiveConfig,
   encodeMultipart,
   imageDimensions,
@@ -1353,6 +1068,5 @@ export {
   normalizeSourcePaths,
   readMarkup,
   readSourceImages,
-  responseHeadersFor,
   safeFileName,
 };

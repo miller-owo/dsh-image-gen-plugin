@@ -1,8 +1,9 @@
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true });
-globalThis.document = { documentElement: { getAttribute: () => null } };
+globalThis.document = { baseURI: 'https://host.invalid/apps/dsh/', documentElement: { getAttribute: () => null } };
 
 let activeLocale = 'zh-CN';
 const localeListeners = new Set();
@@ -25,11 +26,12 @@ const setLocale = (next) => {
 };
 
 let captured = null;
-globalThis.window = { __ModuleLoader__: { load: (descriptor) => (captured = descriptor) } };
+globalThis.window = Object.assign(new EventTarget(), { __ModuleLoader__: { load: (descriptor) => (captured = descriptor) } });
 
 let hooks = [];
 let cursor = 0;
 let effects = [];
+const previews = [];
 
 const renderComponent = (type, props, children) => {
   if (typeof type !== 'function') return { type, props: { ...(props ?? {}), children }, children };
@@ -38,6 +40,7 @@ const renderComponent = (type, props, children) => {
 
   if (type.prototype && typeof type.prototype.render === 'function') {
     const instance = new type(withChildren);
+    if (type.name === 'ImagePreview') previews.push(instance);
     instance.props = withChildren;
     instance.state = instance.state ?? {};
     const parent = cursor;
@@ -83,6 +86,7 @@ const react = {
   useLayoutEffect: (fn) => effects.push(fn),
   useCallback: (fn) => fn,
 
+  useId: () => 'image-settings-test',
   useRef: (initial) => ({ current: initial }),
 
   Component: class Component {
@@ -165,9 +169,11 @@ const settingsApi = {
   },
 };
 
+const desktopFiles = {};
 plugin.apply({
   locale: localeService,
   remote: { settings: settingsApi },
+  get: name => name === 'remote.desktopFiles' ? desktopFiles : undefined,
   effect: (fn) => fn(),
   slots: {
     inject: (name, callback) => {
@@ -285,7 +291,7 @@ const findByType = (type, extra = {}) => {
 const findByText = (text) => {
   let found = null;
   walk(tree, (node) => {
-    if ((node.children ?? []).includes(text)) found = node;
+    if (node.children === text || (Array.isArray(node.children) && node.children.includes(text))) found = node;
   });
   return found;
 };
@@ -490,6 +496,43 @@ await check('a revision conflict is explained and the form reloads', async () =>
   if (!JSON.stringify(tree).includes('设置已在别处改动')) throw new Error('conflict was not explained');
 });
 
+await check('a wire settings/conflict reloads the current revision even without conflict in the message', async () => {
+  const original = settingsApi.mutate;
+  const row = describeValue.namespaces[0];
+  const revision = row.revision;
+  try {
+    tree = mount();
+    await settle();
+    settingsApi.mutate = async () => {
+      row.revision = 42;
+      return { ok: false, error: { code: 'settings/conflict', message: 'version mismatch' } };
+    };
+    await findByText('保存').props.onClick();
+    tree = rerender();
+    assert.match(JSON.stringify(tree), /请重新填写/);
+    settingsApi.mutate = original;
+    await findByText('保存').props.onClick();
+    assert.equal(mutations.at(-1).revision, 42);
+  } finally {
+    settingsApi.mutate = original;
+    row.revision = revision;
+  }
+});
+
+await check('an unrelated provider cannot become the image settings form when this plugin is missing', async () => {
+  const original = settingsApi.describe;
+  try {
+    settingsApi.describe = async () => ({ ok: true, value: { namespaces: [
+      { ns: 'another-provider', value: { apiUrl: 'not-ours', outputFormat: 'png' } },
+    ] } });
+    tree = mount();
+    await settle();
+    assert.match(JSON.stringify(tree), /当前配置里没有这个插件的配置项/);
+    assert.doesNotMatch(JSON.stringify(tree), /not-ours/);
+    assert.ok(!findByText('保存'));
+  } finally { settingsApi.describe = original; }
+});
+
 await check('a missing settings API says so instead of blanking the section', async () => {
   const localRegistrations = [];
   const localPlugin = captured.factory((id) => (id === 'react' ? react : undefined));
@@ -516,6 +559,7 @@ await check('a missing settings API says so instead of blanking the section', as
   effects = [];
   const rendered = local({ close: () => {} });
   const text = JSON.stringify(rendered);
+  assert.match(text, /毛玻璃配色/);
   if (!text.includes('取不到设置 API')) throw new Error(text.slice(0, 200));
   if (!text.includes('undefined')) throw new Error('the diagnostic does not report what the probe returned');
 });
@@ -588,6 +632,7 @@ await check('no code path reads the document for the language any more', async (
 const renderToolCard = (props) => react.createElement(toolView, props);
 
 const renderCard = (props) => {
+  previews.length = 0;
   hooks = [];
   cursor = 0;
   effects = [];
@@ -659,6 +704,122 @@ const settledCard = (argsRaw, extra = {}) => ({
     argsRaw,
     meta: { images: [], ...extra },
   },
+});
+
+await check('the generation canvas has no fake percentage or premature file request and stops at settlement', () => {
+  const argsRaw = JSON.stringify({ prompt: 'sunset', resolution: '1536x1024', format: 'png' });
+  for (const phase of ['preparing', 'start']) {
+    renderCard({ phase, block: { argsRaw } });
+    const bar = findByType('div', { role: 'progressbar' });
+    assert.ok(bar.props['aria-label'].includes('生成中'));
+    assert.equal(bar.props['aria-valuenow'], undefined);
+    assert.equal(findAllByType('img').length, 0);
+    assert.ok(findByType('div', { className: 'ig-frame ig-stage' }));
+    assert.ok(findByType('div', { className: 'ig-art ig-flow' }).props['aria-hidden']);
+    assert.ok(findByType('div', { className: 'ig-glass' }));
+    const stars = findByType('svg', { className: 'ig-stars' });
+    assert.ok(stars.props['aria-hidden']);
+    assert.ok(stars.children.length > 1);
+    assert.ok(findByType('feGaussianBlur'));
+    assert.equal(findAllByType('image').length, 0);
+    assert.equal(promptTextOf(tree), 'sunset');
+    assert.ok(findByText('1536×1024'));
+  }
+  for (const block of [{ isError: true }, { error: { code: 'ABORTED' }, isError: true }, { meta: { images: [] } }]) {
+    renderCard({ phase: 'result', block });
+    assert.ok(!findByType('div', { role: 'progressbar' }));
+    assert.ok(!findByType('div', { className: 'ig-frame ig-stage' }));
+    assert.ok(!findByType('div', { className: 'ig-art ig-flow' }));
+    assert.ok(!findByType('svg', { className: 'ig-stars' }));
+  }
+  renderCard(settledCard(argsRaw, { images: [{ path: '/a.png' }, { path: '/b.png' }] }));
+  assert.ok(findByType('div', { className: 'ig-body ig-batch' }));
+  assert.equal(findByType('div', { className: 'ig-gallery' }).children.length, 2);
+  assert.equal(findAllByType('div', { 'data-preview': 'loading' }).length, 2);
+  assert.ok(!findByType('svg', { className: 'ig-stars' }));
+  assert.ok(!findByType('div', { className: 'ig-art ig-flow' }));
+  assert.ok(!findByType('div', { className: 'ig-frame ig-stage' }));
+  assert.ok(!promptTextOf(tree));
+});
+
+await check('glass motion is opt-in and reduced motion keeps the colors still', () => {
+  assert.match(source, /@media \(prefers-reduced-motion: no-preference\)\s*\{[^@]*\.ig-flow \.ig-wash-a\s*\{ animation: dsh-ig-glass-wash-a/);
+  assert.match(source, /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.ig-card \.ig-wash \{ animation: none;/);
+  assert.match(source, /\.ig-card \.ig-stage > \.ig-progress \{[^}]*position: absolute;[^}]*height: 3px;/);
+  assert.match(source, /\.ig-card \.ig-stars path \{[^}]*animation: dsh-ig-glint/);
+});
+
+await check('the generating glass uses a white base and theme-independent color washes', () => {
+  const field = source.slice(source.indexOf('.ig-card .ig-flow {'), source.indexOf('.ig-card .ig-stars {'));
+  assert.match(field, /\.ig-flow\s*\{\s*background:\s*#fff;/i);
+  assert.doesNotMatch(field, /var\(--ig-bg\)|#000|\bblack\b/i);
+  for (const letter of ['a', 'b', 'c', 'd']) {
+    assert.match(source, new RegExp(`\\.ig-wash-${letter} \\{ stroke: var\\(--ig-flow-${letter}\\); \\}`));
+  }
+});
+
+await check('glass colors switch immediately in settings and apply to the generating card', async () => {
+  const memory = new Map();
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (key) => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value) },
+  });
+  try {
+    tree = mount();
+    await settle();
+    const swatches = () => findAllByType('button', { className: 'ig-swatch' });
+    assert.deepEqual(swatches().map((button) => button.props['aria-label']), ['琥珀', '海盐', '森林', '莓果']);
+    assert.equal(swatches().find((button) => button.props['aria-label'] === '琥珀').props['aria-pressed'], true);
+    swatches().find((button) => button.props['aria-label'] === '森林').props.onClick();
+    tree = rerender();
+    assert.equal(swatches().find((button) => button.props['aria-label'] === '森林').props['aria-pressed'], true);
+    assert.equal(swatches().find((button) => button.props['aria-label'] === '琥珀').props['aria-pressed'], false);
+    assert.equal(memory.get('dsh-image-gen-plugin.flow-palette'), 'forest');
+    renderCard({ phase: 'preparing', block: { argsRaw: JSON.stringify({ prompt: 'palette' }) } });
+    const card = findByType('div', { className: 'dsh-ig ig-card' });
+    assert.equal(card.props['data-flow-palette'], 'forest');
+    assert.deepEqual(card.props.style, {
+      '--ig-flow-a': '#7fbb26', '--ig-flow-b': '#25b359', '--ig-flow-c': '#12a681', '--ig-flow-d': '#d9cf30',
+    });
+    tree = mount();
+    await settle();
+    swatches().find((button) => button.props['aria-label'] === '琥珀').props.onClick();
+    tree = rerender();
+    assert.equal(memory.get('dsh-image-gen-plugin.flow-palette'), 'amber');
+    const key = 'dsh-image-gen-plugin.flow-palette';
+    for (const [stored, selected] of [['ocean', '海盐'], ['invalid', '琥珀']]) {
+      memory.set(key, stored);
+      window.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea: globalThis.localStorage }));
+      tree = rerender();
+      assert.equal(swatches().find(button => button.props['aria-pressed']).props['aria-label'], selected);
+      assert.equal(memory.get(key), stored);
+    }
+  } finally {
+    if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    else delete globalThis.localStorage;
+  }
+});
+
+await check('a known canvas keeps its ratio through preview, auto follows the decoded file', () => {
+  for (const [resolution, ratio] of [['2048x1152', 16 / 9], ['1024x1536', 2 / 3], ['auto', 1], ['2048x11', 1]]) {
+    const argsRaw = JSON.stringify({ prompt: 'canvas', resolution });
+    renderCard({ phase: 'start', block: { argsRaw } });
+    const frame = findByType('div', { className: 'ig-frame ig-stage' });
+    assert.equal(frame.props.style.aspectRatio, String(ratio));
+    assert.equal(frame.props['data-wide'], ratio > 1);
+    renderCard(settledCard(argsRaw, { size: resolution, images: [{ path: '/poster.png' }] }));
+    assert.deepEqual(findByType('div', { 'data-preview': 'loading' }).props.style, frame.props.style);
+    const item = previews[0];
+    item.active = true;
+    item.image = { naturalWidth: 1536, naturalHeight: 1024 };
+    item.setState = (update) => Object.assign(item.state, update(item.state));
+    item.settle(item.state.src, 'ready');
+    tree = item.render();
+    assert.equal(findByType('div', { 'data-preview': 'ready' }).props.style.aspectRatio, '1.5');
+    assert.equal(findByType('div', { role: 'progressbar' }), null);
+    assert.equal(findByType('img').props.style.objectFit, 'contain');
+  }
 });
 
 await check('a settled call reveals the complete prompt, not a segment', () => {
@@ -877,73 +1038,143 @@ await check('the settings page is defaults plus connection, with no call-paramet
   }
 });
 
-await check('clearing records takes a confirmation, and posts to the host route', async () => {
+await check('the four panels share one draft, remask the key and save changes together', async () => {
+  tree = mount();
+  await settle();
+  const tabs = () => findAllByType('button', { role: 'tab' });
+  const active = (index) => {
+    const items = tabs();
+    const panels = findAllByType('div', { role: 'tabpanel', hidden: false });
+    assert.equal(items.length, 4);
+    assert.equal(panels.length, 1);
+    assert.deepEqual(items.filter((item) => item.props['aria-selected']), [items[index]]);
+    assert.equal(items[index].props.tabIndex, 0);
+    assert.equal(items[index].props['aria-controls'], panels[0].props.id);
+    assert.equal(panels[0].props['aria-labelledby'], items[index].props.id);
+  };
+  const go = (index) => {
+    tabs()[index].props.onClick();
+    tree = rerender();
+    active(index);
+  };
+  active(0);
+  findByType('button', { 'aria-label': 'gpt-image-2.6-flare' }).props.onClick();
+  findByText('显示').props.onClick();
+  tree = rerender();
+  assert.equal(findByType('input', { name: 'secret' }).props.type, 'text');
+  go(1);
+  findByText('1536×1024').props.onClick();
+  findByType('select', { name: 'outputFormat' }).props.onChange({ target: { value: 'jpeg' } });
+  go(2);
+  assert.match(findByType('code').children, /日落\.jpg$/);
+  findByType('button', { title: '{index}' }).props.onClick();
+  tree = rerender();
+  assert.match(findByType('code').children, /日落1\.jpg$/);
+  go(3);
+  const switches = findAllByType('input', { role: 'switch' });
+  assert.equal(switches.length, 3);
+  switches[1].props.onChange({ target: { checked: false } });
+  go(0);
+  assert.equal(findByType('input', { name: 'secret' }).props.type, 'password');
+  assert.equal(findByType('input', { name: 'model' }).props.value, 'gpt-image-2.6-flare');
+  assert.ok(findByText('有未保存的修改'));
+  go(1);
+  assert.equal(findByText('1536×1024').props['aria-pressed'], true);
+  assert.equal(findByType('input', { type: 'range' }).props.disabled, true);
+  await findByText('保存').props.onClick();
+  const saved = Object.fromEntries(mutations.at(-1).ops.map(({ path, value }) => [path[0], value]));
+  assert.equal(saved.model, 'gpt-image-2.6-flare');
+  assert.equal(saved.defaultResolution, '1536x1024');
+  assert.equal(saved.fileNameFormat, '{time}-{prompt}{index}');
+  assert.equal(saved.sendsOutputCompression, false);
+});
 
-  const calls = [];
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    calls.push({ url: String(url), init });
-    return { ok: true, status: 200, json: async () => ({ cleared: 7, indexRemoved: true }) };
-  };
-  const findButton = (label) => {
-    let found = null;
-    walk(tree, (node) => {
-      if (node.type !== 'button') return;
-      const children = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
-      if (children.filter((child) => typeof child === 'string').join('').includes(label)) found = node;
-    });
-    return found;
-  };
+await check('reload confirms a dirty draft, cancellation and a failed read both preserve it', async () => {
+  const original = settingsApi.describe;
   try {
     tree = mount();
     await settle();
-
-    const trigger = findButton('清除图片记录');
-    if (!trigger) throw new Error('the clear button is missing');
-    trigger.props.onClick();
+    await pump();
+    // This fixture schedules the initial read on every render. Hold those background
+    // reads so they cannot overwrite the draft while we exercise the explicit action.
+    settingsApi.describe = () => new Promise(() => {});
+    const model = () => findByType('input', { name: 'model' }).props;
+    const click = (label) => { findByText(label).props.onClick(); tree = rerender(); };
+    model().onChange({ target: { value: 'draft-model' } });
     tree = rerender();
-    await settle();
-
-    const afterFirstClick = JSON.stringify(tree);
-    if (calls.length !== 0) throw new Error('the first click already sent the request');
-    if (!afterFirstClick.includes('确定清除图片记录？')) throw new Error('no confirmation was shown');
-
-    if (!afterFirstClick.includes('图片文件本身不会被删除')) throw new Error('the warning does not say the files are kept');
-    if (!afterFirstClick.includes('无法撤销')) throw new Error('the warning does not say it is irreversible');
-
-    findButton('取消').props.onClick();
+    click('重新读取');
+    assert.ok(findByText('放弃未保存的修改并重新读取？'));
+    click('取消');
+    assert.equal(model().value, 'draft-model');
+    assert.ok(!findByText('放弃并重新读取'));
+    click('重新读取');
+    settingsApi.describe = async () => { throw new Error('offline during reload'); };
+    await findByText('放弃并重新读取').props.onClick();
+    settingsApi.describe = () => new Promise(() => {});
     tree = rerender();
-    await settle();
-    if (calls.length !== 0) throw new Error('cancelling still sent the request');
-    if (JSON.stringify(tree).includes('确定清除图片记录？')) throw new Error('the confirmation survived cancel');
-
-    findButton('清除图片记录').props.onClick();
+    assert.ok(findByText('offline during reload'));
+    assert.equal(model().value, 'draft-model');
+    assert.equal(findByText('保存').props.disabled, false);
+    click('重新读取');
+    settingsApi.describe = original;
+    await findByText('放弃并重新读取').props.onClick();
     tree = rerender();
-    await settle();
-    findButton('确定清除').props.onClick();
-    await settle();
-    if (calls.length !== 1) throw new Error(`${calls.length} requests were sent, expected 1`);
-    if (calls[0].init.method !== 'POST') throw new Error(calls[0].init.method);
-    if (calls[0].init.headers['x-dsh-image-generation-action'] !== 'clear-records') {
-      throw new Error(JSON.stringify(calls[0].init.headers));
-    }
-    if (!JSON.stringify(tree).includes('已清除 7 条记录')) throw new Error('the result count was not reported');
-  } finally {
-    globalThis.fetch = originalFetch;
-    tree = mount();
-    await settle();
+    assert.equal(model().value, describeValue.namespaces[0].value.model);
+    assert.ok(!findByText('有未保存的修改'));
+  } finally { settingsApi.describe = original; }
+});
+
+await check('missing credentials link to connection without blocking unrelated defaults', async () => {
+  tree = mount();
+  await settle();
+  for (const [name, label] of [['secret', 'API 密钥'], ['apiUrl', 'API 地址']]) {
+    findByType('input', { name }).props.onChange({ target: { value: ' ' } });
+    findByText('默认参数').props.onClick();
+    tree = rerender();
+    assert.equal(findByText('保存').props.disabled, false);
+    findByText(`生成图片前，请先填写${label}。`).props.onClick();
+    tree = rerender();
+    assert.equal(findByText('模型连接').props['aria-selected'], true);
   }
 });
 
-await check('the client and the host agree on the records route', () => {
+await check('keyboard navigation wraps and cross-panel validation points to the invalid control', async () => {
+  tree = mount();
+  await settle();
+  const navigate = (key, expected) => {
+    let focused, prevented;
+    const targets = Array.from({ length: 4 }, (_, i) => ({ focus() { focused = i; } }));
+    findByType('div', { role: 'tablist' }).props.onKeyDown({
+      key, preventDefault() { prevented = true; }, currentTarget: { querySelectorAll: () => targets },
+    });
+    tree = rerender();
+    assert.equal(focused, expected);
+    assert.equal(prevented, true);
+    assert.equal(findAllByType('button', { role: 'tab' })[expected].props['aria-selected'], true);
+  };
+  navigate('ArrowLeft', 3);
+  navigate('ArrowRight', 0);
+  navigate('End', 3);
+  findByType('input', { name: 'requestTimeoutSec' }).props.onChange({ target: { value: '25' } });
+  navigate('Home', 0);
+  assert.equal(findByText('保存').props.disabled, true);
+  findByText('前往「高级设置」').props.onClick();
+  tree = rerender();
+  const field = findByType('input', { name: 'requestTimeoutSec' });
+  assert.equal(findByText('高级设置').props['aria-selected'], true);
+  assert.equal(field.props['aria-invalid'], true);
+  assert.ok(field.props['aria-describedby'].includes(findByText('超时须在 30 到 2,147,483 秒之间。').props.id));
+  field.props.onChange({ target: { value: '45' } });
+  tree = rerender();
+  assert.equal(findByText('保存').props.disabled, false);
+  assert.ok(!findByType('div', { role: 'alert' }));
+});
 
-  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
-  const hostSource = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
-  const fromClient = /const RECORDS_ROUTE = '([^']+)'/.exec(clientSource)?.[1];
-  const fromHost = /export const RECORDS_ROUTE = '([^']+)'/.exec(hostSource)?.[1];
-  if (!fromClient) throw new Error('the client does not declare the records route');
-  if (!fromHost) throw new Error('the host does not export the records route');
-  if (fromClient !== fromHost) throw new Error(`client ${fromClient} vs host ${fromHost}`);
+await check('settings no longer offer or request image record deletion', async () => {
+  tree = mount();
+  await settle();
+  assert.doesNotMatch(JSON.stringify(tree), /清除图片记录|Clear image records/);
+  assert.doesNotMatch(source, /clear-records|RECORDS_ROUTE|\/dsh-image-generation\/(records|file)/);
 });
 
 await check('no component can skip a hook on some renders', () => {
@@ -1051,14 +1282,9 @@ await check('the card keeps its own layout when the prompt is enormous', () => {
     nodes += 1;
   });
   if (nodes > 60) throw new Error(`the card rendered ${nodes} nodes for one prompt`);
-  // The frame box is a fixed square, so it cannot be pushed around by the pane above it.
-  const settled = renderCard({ phase: 'result', block: { call: { argsRaw: JSON.stringify({ prompt: huge }) }, meta: { images: [{ url: '/f/a.png', path: 'a.png' }] } }, useDisclosure: withDisclosure(false) });
-  let link = null;
-  walk(settled, (node) => {
-    if (node.type === 'a') link = node;
-  });
-  if (!link) throw new Error('the frame disappeared when the prompt was long');
-  if (link.props.style.width !== 260 || link.props.style.height !== 260) throw new Error('the frame box is not fixed');
+  renderCard(settledCard(JSON.stringify({ prompt: huge }), { images: [{ path: '/a.png' }] }));
+  assert.ok(findAllByType('div').some(({ props }) => props.style?.width === 260 && props.style.maxWidth === '100%'));
+  assert.ok(findAllByType('div').some(({ props }) => props.style?.aspectRatio === '1' && props.style.overflow === 'hidden'));
 });
 
 await check('the card gets its translator from the language hook, not from the module scope', () => {
@@ -1278,7 +1504,7 @@ await check('the parameters disclosure lists only the arguments that were passed
         name: 'generate_image',
         argsRaw: JSON.stringify({ prompt: 'a cat', resolution: '1536x1024', quality: 'max', count: 2 }),
       },
-      meta: { images: [{ url: '/f/a.png', path: 'a.png', bytes: 10 }] },
+      meta: { images: [{ url: '/f/a.png', path: '/a.png', bytes: 10 }] },
     },
     useDisclosure: withDisclosure(true),
   });
@@ -1292,17 +1518,21 @@ await check('the parameters disclosure lists only the arguments that were passed
   if (text.includes('位置:')) throw new Error('an unpassed location was invented');
 });
 
-await check('an omitted size reads as auto rather than as nothing', () => {
+await check('size reflects the recorded effective value, never an invented auto default', () => {
   const card = renderCard({
     phase: 'result',
     block: {
       call: { name: 'generate_image', argsRaw: JSON.stringify({ prompt: 'a cat' }) },
-      meta: { images: [] },
+      meta: { images: [], size: '1536x1024' },
     },
     useDisclosure: withDisclosure(true),
   });
   const text = JSON.stringify(card);
-  if (!text.includes('尺寸: auto')) throw new Error('the default size is not shown');
+  assert.match(text, /尺寸: 1536x1024/);
+  const missing = renderCard({ ...settledCard('{"prompt":"x"}'), useDisclosure: withDisclosure(true) });
+  assert.match(JSON.stringify(missing), /尺寸: 使用设置默认值/);
+  const explicit = renderCard({ ...settledCard('{"prompt":"x","resolution":"auto"}'), useDisclosure: withDisclosure(true) });
+  assert.match(JSON.stringify(explicit), /尺寸: auto/);
 
   if (text.includes('写盘文件')) throw new Error('a file count was listed for an empty result');
 });
@@ -1439,7 +1669,7 @@ await check('the disclosure sits below the frames it produced', () => {
     phase: 'result',
     block: {
       call: { argsRaw: JSON.stringify({ prompt: 'a corgi in a hat' }) },
-      meta: { images: [{ url: '/f/a.png', path: 'a.png', bytes: 10 }] },
+      meta: { images: [{ url: '/f/a.png', path: '/a.png', bytes: 10 }] },
     },
     useDisclosure: withDisclosure(false),
   });
@@ -1461,50 +1691,203 @@ await check('the disclosure sits below the frames it produced', () => {
   if (disclosureAt < imageAt) throw new Error(`the disclosure precedes the image (${disclosureAt} < ${imageAt})`);
 });
 
-await check('a frame that fails to load cannot stretch the card', () => {
-
-  const card = renderCard({
-    phase: 'result',
-    block: {
-      call: { argsRaw: JSON.stringify({ prompt: 'x' }) },
-      meta: { images: [{ url: '/dsh-image-generation/file/missing.png', path: 'D:\\a very long directory\\missing.png' }] },
-    },
-    useDisclosure: withDisclosure(false),
-  });
-  let link = null;
-  let img = null;
-  walk(card, (node) => {
-    if (node.type === 'a') link = node;
-    if (node.type === 'img') img = node;
-  });
-  if (!link || !img) throw new Error('the frame did not render');
-  if (link.props.style.width !== 260 || link.props.style.height !== 260) throw new Error('the frame box is not fixed');
-  if (link.props.style.overflow !== 'hidden') throw new Error('the frame box does not clip');
-  if (img.props.alt !== '生成的图片') throw new Error(`the alt is "${img.props.alt}"`);
-  if (img.props.src !== '/dsh-image-generation/file/missing.png') throw new Error('the source was changed');
+await check('1.2.4 results use the raw path on the first render and for both sidebar buttons', () => {
+  const path = 'D:\\作品 #1\\海报..v1 %20+&.png';
+  const opened = [];
+  const meta = { images: [{ path, url: '/dsh-image-generation/file/wrong.png', bytes: 10 }] };
+  renderCard({ phase: 'result', block: { call: null, meta }, openFile: (arg) => opened.push(arg) });
+  const [img] = findAllByType('img');
+  const url = new URL(img.props.src);
+  assert.equal(url.pathname, '/apps/dsh/api/file');
+  assert.equal(url.searchParams.get('path'), path);
+  assert.ok(url.searchParams.get('load'));
+  assert.ok(!url.searchParams.has('v'));
+  assert.equal(img.props.loading, 'lazy');
+  assert.equal(img.props.decoding, 'async');
+  assert.equal(img.props.style.objectFit, 'contain');
+  assert.equal(findAllByType('a').length, 0);
+  for (const button of findAllByType('button', { title: path })) button.props.onClick();
+  assert.deepEqual(opened, [path, path]);
+  assert.ok(!JSON.stringify(tree).includes('wrong.png'));
 });
 
-await check('the settled card still renders every image and the count', () => {
-  const settled = renderCard({
-    phase: 'result',
-    block: {
-      meta: {
-        title: 'Generated 2 images',
-        images: [
-          { url: '/dsh-image-generation/file/a.png', path: 'D:\\out\\a.png', bytes: 10 },
-          { url: '/dsh-image-generation/file/b.png', path: 'D:\\out\\b.png', bytes: 20 },
-        ],
-      },
-    },
-    useDisclosure: withDisclosure(false),
-  });
-  const urls = [];
-  walk(settled, (node) => {
-    if (node.type === 'img') urls.push(node.props.src);
-  });
-  if (urls.join(',') !== '/dsh-image-generation/file/a.png,/dsh-image-generation/file/b.png') throw new Error(urls.join(','));
-  if (!JSON.stringify(settled).includes('2 张图片')) throw new Error('settled count missing');
+await check('each image opens in the sidebar and reveals its own unencoded path on the host only on click', async () => {
+  const paths = ['D:\\作品 #1\\同名 %20+&.png', '/A/同名 %20+&.png'];
+  const opened = [], revealed = [];
+  desktopFiles.canOpen = async () => ({ ok: true, value: true });
+  desktopFiles.open = async (request, signal) => {
+    signal.throwIfAborted();
+    revealed.push(request);
+    return { ok: true, value: { opened: true } };
+  };
+  renderCard({ ...settledCard('{}', { images: paths.map(path => ({ path })) }), openFile: path => opened.push(path) });
+  assert.deepEqual(revealed, []);
+  for (const [index, item] of previews.entries()) {
+    item.active = true;
+    item.setState = update => Object.assign(item.state, update);
+    item.state.status = 'ready';
+    tree = item.render();
+    assert.deepEqual(findAllByType('button', { className: 'ig-action' }).map(b => b.children), ['打开文件夹', '复制路径']);
+    findByType('button', { className: 'ig-name' }).props.onClick();
+    const reveal = findByText('打开文件夹').props.onClick;
+    await Promise.all([reveal(), reveal()]);
+    assert.equal(item.state.notice, null);
+    assert.equal(item.state.openingFolder, false);
+    assert.equal(opened[index], paths[index]);
+  }
+  assert.deepEqual(revealed, paths.map(path => ({ path, action: 'reveal' })));
 });
+
+await check('folder errors keep the path and retry; a disposed card cannot launch the file manager', async () => {
+  const path = '/saved/海报.png';
+  renderCard(settledCard('{}', { images: [{ path }] }));
+  const item = previews[0];
+  item.active = true;
+  item.setState = update => Object.assign(item.state, update);
+  item.state.status = 'slow';
+  let calls = 0;
+  desktopFiles.open = async () => { calls++; return { ok: false }; };
+  desktopFiles.canOpen = async () => ({ ok: true, value: false });
+  await item.openFolder();
+  assert.equal(calls, 0);
+  assert.equal(item.state.notice, 'folderUnavailable');
+  desktopFiles.canOpen = async () => ({ ok: true, value: true });
+  await item.openFolder();
+  assert.equal(item.state.notice, 'folderFailed');
+  tree = item.render();
+  assert.ok(findByText(path) && findByText('重试') && findByText('复制路径'));
+  const pending = item.openFolder();
+  item.componentWillUnmount();
+  await pending;
+  assert.equal(calls, 1);
+  delete desktopFiles.canOpen;
+  delete desktopFiles.open;
+});
+
+await check('a result-only child can replay mixed JSON metadata in order, without guessing paths', () => {
+  const images = [{ path: '/A/same.gif' }, { url: '/old' }, { path: 'relative.png' }, null,
+    { path: '/B/same.gif', url: '/old' }, { path: '/A/same.gif' }];
+  const meta = JSON.stringify({ images });
+  renderCard({ phase: 'result', sessionId: 'child', block: { call: null, meta } });
+  assert.deepEqual(findAllByType('img').map((img) => new URL(img.props.src).searchParams.get('path')),
+    ['/A/same.gif', '/B/same.gif', '/A/same.gif']);
+  assert.match(JSON.stringify(tree), /6 张图片/);
+  assert.match(JSON.stringify(tree), /旧记录缺少原图路径/);
+  assert.match(JSON.stringify(tree), /当前无法使用侧栏预览/);
+  assert.ok(!findByText('重试'));
+  renderCard({ phase: 'result', block: { meta: JSON.stringify(meta) } });
+  assert.equal(findAllByType('img').length, 0);
+});
+
+await check('generation errors keep the provider summary and never fetch an image from error text', () => {
+  const card = renderCard({ phase: 'result', block: { isError: true, content: [{ type: 'text', text: '拒绝 /test.png' }],
+    meta: { images: [{ path: '/bad.png' }] } } });
+  assert.match(JSON.stringify(card), /生成失败/);
+  assert.match(JSON.stringify(card), /拒绝 \/test.png/);
+  assert.doesNotMatch(JSON.stringify(card), /0 张图片|预览暂不可用/);
+  assert.equal(findAllByType('img').length, 0);
+});
+
+await check('cancellation, interruption and timeout are not generic failures or stale loading states', () => {
+  const cases = [
+    [{ error: { name: 'AbortError', code: 'ABORTED' } }, '已取消', 'Cancelled'],
+    [{ error: { code: 'ABORTED_BEFORE_DISPATCH' } }, '已取消', 'Cancelled'],
+    [{ error: { name: 'Interrupted', code: 'interrupted' } }, '已中断', 'Interrupted'],
+    [{ content: [{ type: 'text', text: 'Error: Image generation timed out after 30 seconds.' }] }, '生成超时', 'Generation timed out'],
+    [{ error: { name: 'TimeoutError' } }, '生成超时', 'Generation timed out'],
+    [{ content: [{ type: 'text', text: 'Error: Image API answered HTTP 504: upstream timeout' }] }, '生成超时', 'Generation timed out'],
+    [{ content: [{ type: 'text', text: 'Error: Image generation was cancelled before the endpoint answered.' }] }, '已取消', 'Cancelled'],
+  ];
+  try {
+    for (const locale of ['zh-CN', 'en-US']) {
+      setLocale(locale);
+      for (const [data, zh, en] of cases) {
+        const block = { kind: 'tool-result', isError: true, call: null, meta: { images: [{ path: '/stale.png' }] }, ...data };
+        const card = renderCard({ phase: 'result', block });
+        const label = locale === 'zh-CN' ? zh : en;
+        assert.ok(JSON.stringify(card).includes(label), label);
+        assert.doesNotMatch(JSON.stringify(card), /生成中|生成失败|0 张图片|generating\.\.\.|Generation failed|stale\.png/);
+        assert.equal(findAllByType('img').length, 0);
+      }
+    }
+  } finally { setLocale('zh-CN'); }
+});
+
+await check('failed call preserves multiline diagnostics, saved paths and arguments without starting a preview', () => {
+  const block = {
+    isError: true, error: { reason: 'disk full', code: 'ENOSPC' },
+    call: { argsRaw: '{"prompt":"original","count":2,"format":"png"}' },
+    content: [null, { type: 'text', text: '  ' }, { type: 'text', text: 'Error: Image save failed. Saved 1 of 2 images.' },
+      { type: 'image', attachment: { path: '/ignore.png' } }, { type: 'text', text: 'Saved paths:\nD:\\图\\Bearer Project\\first.png' }],
+  };
+  renderCard({ phase: 'result', block, useDisclosure: withDisclosure(true), useToolCallArgumentsPartial: () => '{"prompt":"wrong"}' });
+  const text = JSON.stringify(tree);
+  assert.match(text, /保存失败/);
+  assert.match(text, /disk full/);
+  assert.match(text, /1 of 2/);
+  assert.match(text, /first\.png/);
+  assert.match(text, /Bearer Project/);
+  assert.match(text, /original/);
+  assert.match(text, /张数: 2/);
+  assert.doesNotMatch(text, /wrong|ignore\.png|预览暂不可用|写盘文件|生成中/);
+  assert.equal(findAllByType('img').length, 0);
+  const details = findByType('div', { role: 'alert' });
+  assert.equal(details.props.style.whiteSpace, 'pre-wrap');
+  assert.equal(details.props.style.overflowY, 'auto');
+});
+
+await check('a missing or malformed diagnostic cannot erase a later useful error or crash the card', () => {
+  for (const [data, expected] of [
+    [{ content: [{ type: 'text', text: '' }, { type: 'text', text: 'HTTP 429' }] }, 'HTTP 429'],
+    [{ error: { message: 'permission denied' } }, 'permission denied'],
+    [{ error: { code: 'BAD_INPUT' } }, 'BAD_INPUT'],
+    [{ content: [{ get type() { throw Error('bad block'); } }, { type: 'text', text: 'provider reason' }] }, 'provider reason'],
+    [{ meta: { get summary() { throw Error('bad meta'); } } }, '未提供错误详情'],
+    [{ meta: JSON.stringify({ summary: 'gateway unavailable' }) }, 'gateway unavailable'],
+  ]) {
+    const card = renderCard({ phase: 'result', block: { isError: true, ...data } });
+    const text = JSON.stringify(card);
+    assert.ok(text.includes(expected), expected);
+    assert.doesNotMatch(text, /这张卡片渲染失败|0 张图片|undefined|\[object Object\]/);
+  }
+});
+
+await check('a result recovers from a broken call accessor and a newer DSH argument reader', () => {
+  const args = { text: (key) => key === 'prompt' ? 'from argument view' : undefined, value: (key) => key === 'count' ? 3 : undefined };
+  const running = renderCard({ phase: 'preparing', block: { args } });
+  assert.equal(promptTextOf(running), 'from argument view');
+  const block = { isError: true, args, get call() { throw Error('bad call'); }, content: [{ type: 'text', text: 'HTTP 400' }] };
+  const failed = renderCard({ phase: 'result', block, useDisclosure: withDisclosure(true) });
+  assert.equal(promptTextOf(failed), 'from argument view');
+  assert.match(JSON.stringify(failed), /HTTP 400/);
+  assert.match(JSON.stringify(failed), /张数: 3/);
+});
+
+await check('error text cannot impersonate a save failure or expose a bearer token', () => {
+  const block = { kind: 'tool-result', isError: true, content: [{ type: 'text', text:
+    'Error: Image API answered HTTP 400: invalid Bearer test-credential\nImage save failed.' }] };
+  const card = renderCard({ block });
+  const text = JSON.stringify(card);
+  assert.match(text, /生成失败/);
+  assert.match(text, /HTTP 400/);
+  assert.doesNotMatch(text, /test-credential|图片保存失败|生成中/);
+});
+
+await check('a rendering failure resets for the settled result or a different session or call', () => {
+  const props = { sessionId: 'A', callId: '1', phase: 'start', block: {} };
+  const initial = toolView.getDerivedStateFromProps(props, {});
+  const crashed = { ...initial, ...toolView.getDerivedStateFromError(new Error('render')) };
+  assert.equal(toolView.getDerivedStateFromProps(props, crashed), null);
+  for (const update of [{ phase: 'result' }, { sessionId: 'B' }, { callId: '2' }]) {
+    assert.equal(toolView.getDerivedStateFromProps({ ...props, ...update }, crashed).failure, null);
+  }
+});
+
+// The normal self-check supplies an isolated workspace with a serialized result from process 1.
+if (process.argv[2] === '--replay') {
+  const { runReplayChecks } = await import('./replay.mjs');
+  await runReplayChecks({ check, renderCard, previews, walk, setLocale });
+}
 
 await check('no hostile input shape can throw out of the card', () => {
 
@@ -1553,7 +1936,7 @@ await check('a malformed result meta renders nothing instead of throwing', () =>
   const broken = renderCard({ phase: 'result', block: { meta: 'not-an-object' } });
   const empty = renderCard({ phase: 'result', block: {} });
   if (JSON.stringify(broken).includes('"img"')) throw new Error('rendered images from junk');
-  if (!JSON.stringify(empty).includes('0 张图片')) throw new Error(JSON.stringify(empty).slice(0, 200));
+  if (!JSON.stringify(empty).includes('未返回图片')) throw new Error(JSON.stringify(empty).slice(0, 200));
 });
 
 await check('a hostile meta is filtered, not escalated to the boundary', () => {
@@ -1570,8 +1953,8 @@ await check('a hostile meta is filtered, not escalated to the boundary', () => {
           {},
           { url: 5 },
           { url: '' },
-          { get url() { throw new Error('image url blew up'); } },
-          { url: '/ok.png', path: 'ok.png' },
+          { get path() { throw new Error('image path blew up'); } },
+          { get url() { throw new Error('legacy URL must not be read'); }, path: '/ok.png' },
         ],
       },
     },
@@ -1583,7 +1966,7 @@ await check('a hostile meta is filtered, not escalated to the boundary', () => {
   walk(node, (entry) => {
     if (entry.type === 'img') urls.push(entry.props.src);
   });
-  if (urls.join(',') !== '/ok.png') throw new Error(`rendered ${urls.join(',') || 'nothing'}`);
+  assert.deepEqual(urls.map((url) => new URL(url).searchParams.get('path')), ['/ok.png']);
 });
 
 await check('the boundary still renders a card when the view itself fails', () => {
@@ -1692,6 +2075,68 @@ await check('the form never calls an illegal size legal', async () => {
     tree = rerender();
     if (sizeErrorOf(tree) === null) throw new Error(`${size} passed the form check`);
   }
+});
+
+await check('invalid defaults cannot be saved, but a small valid GIF is accepted', async () => {
+  tree = mount();
+  await settle();
+  const select = (choice, value) => {
+    const field = findAllByType('select').find((node) => optionValues(node).includes(choice));
+    field.props.onChange({ target: { value } });
+    tree = rerender();
+  };
+  const size = (value) => {
+    findByType('input', { placeholder: '宽x高，如 1536x864' }).props.onChange({ target: { value } });
+    tree = rerender();
+  };
+  const blocked = (reason) => {
+    const save = findByText('保存');
+    assert.equal(save.props.disabled, true, `Save should be blocked: ${reason}`);
+    assert.ok(JSON.stringify(tree).includes(reason));
+    // This guard runs before the first await. Keep edits together before the fixture's next describe().
+    save.props.onClick();
+    assert.equal(mutations.length, 0);
+  };
+  mutations.length = 0;
+  size('512x512');
+  blocked('655360');
+  select('gif', 'gif');
+  assert.equal(sizeErrorOf(tree), null);
+  assert.equal(findByText('保存').props.disabled, false);
+  size('00x00');
+  blocked('宽x高');
+  size('1024x1024');
+  select('gif', 'svg');
+  blocked('SVG');
+  select('10', '1');
+  select('transparent', 'transparent');
+  blocked('透明背景');
+  select('gif', 'webp');
+  assert.equal(findByText('保存').props.disabled, false);
+  await findByText('保存').props.onClick();
+  assert.equal(mutations.length, 1);
+});
+
+await check('settings validate legacy mixed-case formats, unknown choices and invalid timeouts', async () => {
+  const row = describeValue.namespaces[0];
+  const original = row.value;
+  try {
+    for (const [values, expected] of [
+      [{ outputFormat: ' SVG ' }, 'SVG 只能'],
+      [{ outputFormat: 'JPEG', background: 'Transparent' }, '透明背景只支持'],
+      [{ outputFormat: 'bad-format' }, '选择支持的值'],
+      [{ requestTimeoutSec: 0 }, '超时须'],
+      [{ requestTimeoutSec: 29 }, '超时须'],
+      [{ safetyIdentifier: '字'.repeat(129) }, '安全标识不能超过'],
+      [{ outputFormat: 'GIF', defaultResolution: '512X512' }, null],
+    ]) {
+      row.value = { ...original, ...values };
+      tree = mount();
+      await settle();
+      assert.equal(findByText('保存').props.disabled, Boolean(expected));
+      if (expected) assert.ok(JSON.stringify(tree).includes(expected), expected);
+    }
+  } finally { row.value = original; }
 });
 
 const failures = results.filter((line) => line.startsWith('FAIL'));

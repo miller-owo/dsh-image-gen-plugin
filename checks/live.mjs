@@ -1,48 +1,13 @@
-import { existsSync } from 'node:fs';
+import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { createRequire, register } from 'node:module';
-
-const require = createRequire(import.meta.url);
-const roots = [];
-for (const specifier of ['@deepseek-ai/dsh-tools/package.json', '@deepseek-ai/schemastery/package.json']) {
-  try {
-    roots.push(join(require.resolve(specifier), '..', '..'));
-  } catch {
-
-  }
-}
-if (process.env.DSH_PACKAGE_ROOT) roots.push(process.env.DSH_PACKAGE_ROOT);
-const global = join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai');
-if (existsSync(global)) roots.push(global);
-
-const targets = { schemastery: 'lib/index.mjs', 'dsh-tools': 'lib/index.js' };
-
-register(
-  `data:text/javascript;base64,${Buffer.from(`
-    import { existsSync } from 'node:fs';
-    import { join } from 'node:path';
-    import { pathToFileURL } from 'node:url';
-    const roots = ${JSON.stringify([...new Set(roots)])};
-    const targets = ${JSON.stringify(targets)};
-    export async function resolve(specifier, context, next) {
-      const name = specifier.startsWith('@deepseek-ai/') ? specifier.slice('@deepseek-ai/'.length) : '';
-      if (targets[name]) {
-        for (const root of roots) {
-          const candidate = join(root, name, targets[name]);
-          if (existsSync(candidate)) return { url: pathToFileURL(candidate).href, shortCircuit: true };
-        }
-        throw new Error('Could not resolve ' + specifier + '; set DSH_PACKAGE_ROOT.');
-      }
-      return next(specifier, context);
-    }
-  `).toString('base64')}`,
-);
+import { isAbsolute, join } from 'node:path';
+import { mock } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import './dsh.mjs';
 
 const { apply, Config } = await import('../index.js');
 const { deflateSync } = await import('node:zlib');
-const { mkdir, mkdtemp, readFile, rm, stat, writeFile } = await import('node:fs/promises');
+const { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } = await import('node:fs/promises');
 
 const results = [];
 const check = async (label, fn) => {
@@ -72,16 +37,14 @@ function chunk(type, data) {
   return Buffer.concat([length, body, crc]);
 }
 
-function tinyPng() {
-  const width = 8;
-  const height = 8;
-  const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(width * 3, 0x40)]);
+function tinyPng({ width = 8, height = 8, alpha = false, fill = 0x40 } = {}) {
+  const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(width * (alpha ? 4 : 3), fill)]);
   const raw = Buffer.concat(Array.from({ length: height }, () => row));
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
-  ihdr[9] = 2;
+  ihdr[9] = alpha ? 6 : 2;
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr),
@@ -106,34 +69,14 @@ globalThis.fetch = async (url, init) => {
 };
 
 let registered;
-const registeredRoutes = [];
-const routeFor = (kind, path) => registeredRoutes.find((entry) => entry.kind === kind && entry.path === path);
-let registeredRoute;
 const fakeCtx = {
   effect: (fn) => fn(),
-  inject: (names, fn) => {
-    if (names.includes('webServer')) fn({ webServer: { register: (route) => { registeredRoutes.push(route); registeredRoute = route; return () => {}; } } });
-  },
   tools: { register: (definition) => ((registered = definition), () => {}) },
 };
 
-const applyPlugin = (config, context = fakeCtx) => {
-  const result = apply(context, config);
-  registeredRoute = routeFor('prefix', '/dsh-image-generation/file');
-  if (!registeredRoute) {
-    throw new Error(`no image route among ${registeredRoutes.map((entry) => `${entry.kind} ${entry.path}`).join(', ')}`);
-  }
-  return result;
-};
+const applyPlugin = (config) => apply(fakeCtx, config);
 
 applyPlugin(Config({ secret: 'sk-test', outputDir, count: 2 }));
-
-registeredRoute = routeFor('prefix', '/dsh-image-generation/file');
-if (!registeredRoute) throw new Error(`no image route among ${registeredRoutes.map((entry) => entry.path).join(', ')}`);
-const recordsRoute = routeFor('exact', '/dsh-image-generation/records');
-if (!recordsRoute) throw new Error('the records route is not registered');
-
-let firstFileName;
 
 const execution = (workspace, signal = new AbortController().signal) => ({
   signal,
@@ -148,6 +91,24 @@ const capture = async (params, exec) => {
   return value;
 };
 
+const frame = { b64_json: png.toString('base64') };
+async function withGateway(override, test, config = {}) {
+  const previous = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return override ? override(init) : Response.json({ data: [frame] });
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'image-call-'));
+  try {
+    applyPlugin(Config({ secret: 'sk-test', outputDir: dir, ...config }));
+    await test(dir, calls);
+  } finally {
+    globalThis.fetch = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 await check('a call writes every returned image to the configured directory', async () => {
   const value = await capture(
     { prompt: 'a corgi in a hat', resolution: '1536x1024', background: 'transparent' },
@@ -159,13 +120,17 @@ await check('a call writes every returned image to the configured directory', as
   for (const image of value.images) {
     const info = await stat(image.path);
     if (info.size !== png.byteLength) throw new Error(`${image.path} holds ${info.size} bytes`);
-    if (!image.url.startsWith('/dsh-image-generation/file/')) throw new Error(image.url);
+    assert.ok(isAbsolute(image.path) && !('url' in image));
+    assert.deepEqual(await readFile(image.path), png);
     if (image.mime !== 'image/png') throw new Error(image.mime);
   }
-  firstFileName = value.images[0].path.split(/[\\/]/).pop();
+  const meta = JSON.parse(JSON.stringify(registered.output.presentationMeta({}, value)));
+  assert.equal(meta.previewVersion, 2);
+  assert.equal(meta.savedTo, outputDir);
+  assert.deepEqual(meta.images, value.images.map(({ path, bytes, mime }) => ({ path, bytes, mime })));
 });
 
-await check('location points a call at its own directory, and the frame is still servable', async () => {
+await check('relative location resolves against the session even when an output directory is configured', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'dsh-image-gen-ws-'));
   const value = await registered.execute(
     { prompt: 'a product shot', location: 'assets/covers' },
@@ -178,23 +143,6 @@ await check('location points a call at its own directory, and the frame is still
     const info = await stat(image.path);
     if (info.size !== png.byteLength) throw new Error(`${image.path} holds ${info.size} bytes`);
   }
-
-  const name = value.images[0].path.split(/[\\/]/).pop();
-  let status;
-  let payload;
-  const res = {
-    writeHead(code) {
-      status = code;
-      return this;
-    },
-    end(body) {
-      payload = body;
-      return this;
-    },
-  };
-  await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(name)}` }, res);
-  if (status !== 200) throw new Error(`status ${status} for a file written outside the configured roots`);
-  if (payload.byteLength !== png.byteLength) throw new Error(`served ${payload.byteLength} bytes`);
 
   await rm(workspace, { recursive: true, force: true });
 });
@@ -343,108 +291,6 @@ await check('the request body is exactly what the endpoint expects', () => {
   if ('safety_identifier' in body) throw new Error('an empty safety identifier was sent');
 });
 
-await check('the image route serves the written file with a sane content type', async () => {
-  let status;
-  let headers;
-  let payload;
-  const res = {
-    writeHead(code, head) {
-      status = code;
-      headers = head;
-      return this;
-    },
-    end(body) {
-      payload = body;
-      return this;
-    },
-  };
-  await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(firstFileName)}` }, res);
-  if (status !== 200) throw new Error(`status ${status}`);
-  if (headers['content-type'] !== 'image/png') throw new Error(headers['content-type']);
-  if (payload.byteLength !== png.byteLength) throw new Error(`served ${payload.byteLength} bytes`);
-});
-
-await check('the route refuses to walk out of the output directory', async () => {
-  let status = 0;
-  const res = {
-    writeHead(code) {
-      status = code;
-      return this;
-    },
-    end() {
-      return this;
-    },
-  };
-  await registeredRoute.handler({ url: '/dsh-image-generation/file/..%2F..%2Findex.js' }, res);
-  if (status === 200) throw new Error('the traversal was served');
-});
-
-await check('the route answers a malformed escape instead of throwing', async () => {
-
-  for (const url of ['/dsh-image-generation/file/%E0%A4%A', '/dsh-image-generation/file/%']) {
-    let status = 0;
-    const res = {
-      writeHead(code) {
-        status = code;
-        return this;
-      },
-      end() {
-        return this;
-      },
-    };
-    await registeredRoute.handler({ url }, res);
-    if (status !== 400) throw new Error(`${url} answered ${status}`);
-  }
-});
-
-await check('a shared basename resolves to the frame the card just produced', async () => {
-
-  const dirA = await mkdtemp(join(tmpdir(), 'dsh-route-a-'));
-  const dirB = await mkdtemp(join(tmpdir(), 'dsh-route-b-'));
-  const payload = async () =>
-    new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }), { status: 200 });
-  const original = globalThis.fetch;
-
-  globalThis.fetch = payload;
-  applyPlugin(Config({ secret: 'sk-test', outputDir: dirA, fileNameFormat: 'same' }));
-  await registered.execute({ prompt: 'x' }, execution(dirA));
-  const second = await registered.execute({ prompt: 'x' }, execution(dirB));
-  globalThis.fetch = original;
-
-  const name = second.images[0].path.split(/[\\/]/).pop();
-  let status = 0;
-  let served = 0;
-  const res = {
-    writeHead(code) {
-      status = code;
-      return this;
-    },
-    end(chunk) {
-      if (Buffer.isBuffer(chunk)) served = chunk.length;
-      return this;
-    },
-  };
-  await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(name)}` }, res);
-  if (status !== 200) throw new Error(`the newest file answered ${status}`);
-  if (served !== png.byteLength) throw new Error(`served ${served} bytes`);
-
-  let firstStatus = 0;
-  const firstRes = {
-    writeHead(code) {
-      firstStatus = code;
-      return this;
-    },
-    end() {
-      return this;
-    },
-  };
-  await registeredRoute.handler({ url: '/dsh-image-generation/file/same.png' }, firstRes);
-  if (firstStatus !== 200) throw new Error(`the first file answered ${firstStatus}`);
-
-  await rm(dirA, { recursive: true, force: true });
-  await rm(dirB, { recursive: true, force: true });
-});
-
 await check('passing a source image switches the call to the edit endpoint', async () => {
 
   const dir = await mkdtemp(join(tmpdir(), 'dsh-edit-'));
@@ -495,25 +341,6 @@ await check('a text-only call still reaches the generation endpoint as JSON', as
   if (body.prompt !== 'a corgi') throw new Error(body.prompt);
 });
 
-const serve = async (fileName) => {
-  let status = 0;
-  let headers;
-  let payload;
-  const res = {
-    writeHead(code, head) {
-      status = code;
-      headers = head;
-      return this;
-    },
-    end(chunk) {
-      payload = chunk;
-      return this;
-    },
-  };
-  await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(fileName)}` }, res);
-  return { status, headers, payload };
-};
-
 await check('gif output asks for its frames and writes what came back', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-gif-'));
   const gifBytes = Buffer.concat([Buffer.from('GIF89a', 'latin1'), Buffer.alloc(48, 0x21)]);
@@ -545,14 +372,12 @@ await check('gif output asks for its frames and writes what came back', async ()
   const info = await stat(value.images[0].path);
   if (info.size !== gifBytes.byteLength) throw new Error(`${value.images[0].path} holds ${info.size} bytes`);
 
-  const name = value.images[0].path.split(/[\\/]/).pop();
-  const served = await serve(name);
-  if (served.status !== 200) throw new Error(`the gif answered ${served.status}`);
-  if (served.headers['content-type'] !== 'image/gif') throw new Error(served.headers['content-type']);
+  assert.deepEqual(await readFile(value.images[0].path), gifBytes);
+  assert.equal(registered.output.presentationMeta({}, value).images[0].mime, 'image/gif');
   await rm(dir, { recursive: true, force: true });
 });
 
-await check('svg output writes the vector document and serves it as a policy-bound document', async () => {
+await check('svg output writes the vector document and records its original path', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-svg-'));
   const svg = Buffer.from(
     '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="32" cy="32" r="30" fill="teal"/></svg>',
@@ -580,13 +405,9 @@ await check('svg output writes the vector document and serves it as a policy-bou
   const written = await readFile(value.images[0].path);
   if (!written.equals(svg)) throw new Error('the vector document changed on the way to disk');
 
-  const name = value.images[0].path.split(/[\\/]/).pop();
-  const served = await serve(name);
-  if (served.status !== 200) throw new Error(`the svg answered ${served.status}`);
-  if (served.headers['content-type'] !== 'image/svg+xml') throw new Error(served.headers['content-type']);
-  if (!String(served.headers['content-security-policy'] ?? '').includes("default-src 'none'")) {
-    throw new Error('the vector document was served without a content policy');
-  }
+  assert.deepEqual(registered.output.presentationMeta({}, value).images, [
+    { path: value.images[0].path, bytes: svg.length, mime: 'image/svg+xml' },
+  ]);
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -594,8 +415,7 @@ await check('a markup edit carries the overlay, the plan level, and the safety i
   const dir = await mkdtemp(join(tmpdir(), 'dsh-markup-live-'));
   const sourcePath = join(dir, 'kitchen.png');
   const overlayPath = join(dir, 'circle.png');
-  const overlay = Buffer.from(png);
-  overlay[25] = 6;
+  const overlay = tinyPng({ alpha: true });
   await writeFile(sourcePath, png);
   await writeFile(overlayPath, overlay);
 
@@ -667,6 +487,89 @@ await check('a mask without exactly one source image is refused', async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
+await check('edit paths use the session, never same-named files in the process or output directory', async () => {
+  await withGateway(null, async (dir, calls) => {
+    const session = join(dir, 'session');
+    const other = join(dir, 'process');
+    const source = tinyPng({ fill: 0x37 });
+    const mask = tinyPng({ alpha: true, fill: 0x00 });
+    const markup = tinyPng({ alpha: true, fill: 0x11 });
+    await mkdir(session);
+    await mkdir(other);
+    for (const [name, bytes] of Object.entries({ 'source.png': source, 'mask.png': mask, 'markup.png': markup })) {
+      await writeFile(join(session, name), bytes);
+      await writeFile(join(other, name), png);
+      await writeFile(join(dir, name), png);
+    }
+    const cwd = process.cwd();
+    try {
+      process.chdir(other);
+      for (const [part, bytes] of [['mask', mask], ['markup', markup]]) {
+        await registered.execute({ prompt: 'edit', images: ['source.png'], [part]: `${part}.png` }, execution(session));
+        const { url, init } = calls.at(-1);
+        assert.match(url, /\/images\/edits$/);
+        assert.ok(init.body.includes(source) && init.body.includes(bytes) && !init.body.includes(png));
+        assert.equal(init.body.toString('latin1').split(`name="${part}"`).length, 2);
+      }
+      assert.equal(calls.length, 2);
+    } finally { process.chdir(cwd); }
+  });
+});
+
+await check('non-PNG, opaque, malformed, wrong-sized and unverifiable masks never reach the gateway', async () => {
+  await withGateway(null, async (dir, calls) => {
+    const source = join(dir, 'source.png');
+    const mask = join(dir, 'mask.png');
+    const edit = () => registered.execute({ prompt: 'edit', images: [source], mask }, execution(dir));
+    await writeFile(source, png);
+    for (const [bytes, reason] of [
+      [Buffer.from('GIF89a\x08\x00\x08\x00'), /PNG/i],
+      [png, /alpha/i],
+      [tinyPng({ alpha: true }).subarray(0, 33), /PNG/i],
+      [tinyPng({ alpha: true, height: 4 }), /must match/i],
+    ]) {
+      await writeFile(mask, bytes);
+      await assert.rejects(edit(), reason);
+    }
+    await writeFile(mask, tinyPng({ alpha: true }));
+    await writeFile(source, Buffer.from([0xff, 0xd8, 0xff]));
+    await assert.rejects(edit(), /dimensions/i);
+    assert.equal(calls.length, 0);
+  });
+});
+
+await check('only an omitted resolution uses and validates the configured default', async () => {
+  for (const defaultResolution of ['1024x1024', '3840x3840']) {
+    await withGateway(null, async (dir, calls) => {
+      const run = (args) => registered.execute({ prompt: 'size', ...args }, execution(dir));
+      for (const resolution of ['auto', '1536x1024']) {
+        const result = await run({ resolution });
+        assert.equal(result.size, resolution);
+        assert.equal(JSON.parse(calls.at(-1).init.body).size, resolution);
+        assert.equal(registered.output.presentationMeta({}, result).size, resolution);
+      }
+      if (defaultResolution === '1024x1024') assert.equal((await run({})).size, defaultResolution);
+      else await assert.rejects(run({}), /8294400/);
+      await assert.rejects(run({ resolution: 'invalid' }), /Invalid resolution/);
+      assert.equal(calls.length, defaultResolution === '1024x1024' ? 3 : 2);
+    }, { defaultResolution });
+  }
+});
+
+await check('a semicolon inside an array path is literal; invalid source entries never start a generation', async () => {
+  await withGateway(null, async (dir, calls) => {
+    await writeFile(join(dir, 'test;name.png'), png);
+    const run = (images) => registered.execute({ prompt: 'edit', images }, execution(dir));
+    for (const images of [[''], ['   '], ['test;name.png', '']]) await assert.rejects(run(images), /path/i);
+    // DSH validates the item type before the tool body sees the array.
+    for (const images of [[null], [123]]) await assert.rejects(run(images), /images\[0\].*string/i);
+    assert.equal(calls.length, 0);
+    await run(['test;name.png']);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /\/images\/edits$/);
+  });
+});
+
 await check('the presence of source images is the switch, and nothing else is', async () => {
 
   const dir = await mkdtemp(join(tmpdir(), 'dsh-switch-'));
@@ -699,141 +602,6 @@ await check('the presence of source images is the switch, and nothing else is', 
 
   globalThis.fetch = original;
   await rm(dir, { recursive: true, force: true });
-});
-
-await check('a frame outside the configured roots stays servable after a restart', async () => {
-
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-index-'));
-  const { indexPathForTests, forgetInMemoryFilesForTests } = await import('../index.js');
-
-  const indexBefore = await readFile(indexPathForTests(), 'utf8').catch(() => null);
-  try {
-    const original = globalThis.fetch;
-    globalThis.fetch = async () =>
-      new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }), { status: 200 });
-    applyPlugin(Config({ secret: 'sk-test', outputDir: dir }));
-    const value = await registered.execute({ prompt: 'restart me', location: dir }, execution(dir));
-    globalThis.fetch = original;
-
-    const name = value.images[0].path.split(/[\\/]/).pop();
-
-    const index = JSON.parse(await readFile(indexPathForTests(), 'utf8'));
-    if (index[name] !== value.images[0].path) {
-      throw new Error(`the persisted index does not name ${name}: ${JSON.stringify(index[name] ?? null)}`);
-    }
-
-    forgetInMemoryFilesForTests();
-
-    let status = 0;
-    let served = 0;
-    const res = {
-      writeHead(code) {
-        status = code;
-        return this;
-      },
-      end(chunk) {
-        if (Buffer.isBuffer(chunk)) served = chunk.length;
-        return this;
-      },
-    };
-    await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(name)}` }, res);
-    if (status !== 200) throw new Error(`the route answered ${status} from the persisted index`);
-    if (served !== png.byteLength) throw new Error(`served ${served} bytes, expected ${png.byteLength}`);
-
-    await rm(value.images[0].path, { force: true });
-    let goneStatus = 0;
-    const goneRes = {
-      writeHead(code) {
-        goneStatus = code;
-        return this;
-      },
-      end() {
-        return this;
-      },
-    };
-    await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(name)}` }, goneRes);
-    if (goneStatus === 200) throw new Error('a deleted frame was still served');
-  } finally {
-    if (indexBefore === null) await rm(indexPathForTests(), { force: true });
-    else await writeFile(indexPathForTests(), indexBefore);
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-await check('a frame this process never wrote is found in the workspace', async () => {
-
-  const workspace = await mkdtemp(join(tmpdir(), 'dsh-other-'));
-  const nested = join(workspace, 'out', 'frames');
-  await mkdir(nested, { recursive: true });
-  const name = '2026-10-07T14-35-58-692-other.png';
-  await writeFile(join(nested, name), png);
-
-  applyPlugin(Config({ secret: 'sk-test', outputDir: join(workspace, 'unused') }));
-  const { rememberWorkspaceForTests, forgetInMemoryFilesForTests } = await import('../index.js');
-  rememberWorkspaceForTests(workspace);
-  forgetInMemoryFilesForTests();
-
-  const call = async (requestName) => {
-    let status = 0;
-    let served = 0;
-    const res = {
-      writeHead(code) {
-        status = code;
-        return this;
-      },
-      end(chunk) {
-        if (Buffer.isBuffer(chunk)) served = chunk.length;
-        return this;
-      },
-    };
-    await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(requestName)}` }, res);
-    return { status, served };
-  };
-
-  const hit = await call(name);
-  if (hit.status !== 200) throw new Error(`the workspace fallback answered ${hit.status}`);
-  if (hit.served !== png.byteLength) throw new Error(`served ${hit.served} bytes, expected ${png.byteLength}`);
-
-  const strayName = 'not-ours.png';
-  await writeFile(join(workspace, strayName), png);
-  forgetInMemoryFilesForTests();
-  const stray = await call(strayName);
-  if (stray.status === 200) throw new Error('a name this plugin never writes was served from the workspace');
-  await rm(workspace, { recursive: true, force: true });
-});
-
-await check('a scan alone finds the frame, with no record anywhere', async () => {
-
-  const workspace = await mkdtemp(join(tmpdir(), 'dsh-scanonly-'));
-  const name = '2026-10-07T14-35-58-692-by-scan.png';
-  await writeFile(join(workspace, name), png);
-
-  applyPlugin(Config({ secret: 'sk-test', outputDir: join(workspace, 'unused') }));
-  const { rememberWorkspaceForTests, forgetInMemoryFilesForTests, indexPathForTests } = await import('../index.js');
-  rememberWorkspaceForTests(workspace);
-  forgetInMemoryFilesForTests();
-
-  await rm(indexPathForTests(), { force: true });
-
-  let status = 0;
-  let served = 0;
-  const res = {
-    writeHead(code) {
-      status = code;
-      return this;
-    },
-    end(chunk) {
-      if (Buffer.isBuffer(chunk)) served = chunk.length;
-      return this;
-    },
-  };
-  await registeredRoute.handler({ url: `/dsh-image-generation/file/${encodeURIComponent(name)}` }, res);
-  if (status !== 200) throw new Error(`a scan alone answered ${status}`);
-  if (served !== png.byteLength) throw new Error(`served ${served} bytes, expected ${png.byteLength}`);
-
-  if (!existsSync(indexPathForTests())) throw new Error('the scan hit was not recorded for next time');
-  await rm(workspace, { recursive: true, force: true });
-  await rm(indexPathForTests(), { force: true });
 });
 
 await check('an error keeps the provider message', async () => {
@@ -918,21 +686,93 @@ await check('an HTTP 200 carrying an error envelope is still a failure', async (
   if (message.includes('no data array')) throw new Error(`the envelope was mistaken for a missing data array: ${message}`);
 });
 
-await check('a data array entry without base64 is named rather than silently dropped', async () => {
-  const original = globalThis.fetch;
-  globalThis.fetch = async () =>
-    new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }, { revised_prompt: 'no bytes here' }] }), {
-      status: 200,
+await check('a broken response body never replays a billable POST', async () => {
+  for (const status of [200, 503]) {
+    await withGateway(() => new Response(new ReadableStream({ start(c) { c.error(new Error('interrupted')); } }), { status }), async (dir, calls) => {
+      await assert.rejects(registered.execute({ prompt: 'once' }, execution(dir)), /response body could not be read/);
+      assert.equal(calls.length, 1);
+      assert.deepEqual(await readdir(dir), []);
     });
-  applyPlugin(Config({ secret: 'sk-test', outputDir }));
-  const message = await registered
-    .execute({ prompt: 'x' }, { signal: new AbortController().signal })
-    .then(
-      () => 'resolved',
-      (error) => error.message,
-    );
-  globalThis.fetch = original;
-  if (!message.includes('Image 2')) throw new Error(`the failing entry was not identified: ${message}`);
+  }
+});
+
+await check('a GIF request returning PNG reports PNG without invented animation details', async () => {
+  await withGateway(null, async (dir) => {
+    const value = await registered.execute({ prompt: 'still', format: 'gif' }, execution(dir));
+    assert.equal(value.format, 'png');
+    assert.equal(registered.output.presentationMeta({}, value).format, 'png');
+    assert.ok(!('frames' in value) && !('frameDurationMs' in value));
+    assert.doesNotMatch(registered.output.render({}, value)[0].text, /gif| frames at /i);
+  });
+});
+
+await check('cancelling between file writes retains the first path and stops the batch', async () => {
+  await withGateway(() => Response.json({ data: [frame, frame] }), async (dir, calls) => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const first = join(dir, 'part-1.png');
+    const { existsSync } = await import('node:fs');
+    const checkAbort = signal.throwIfAborted.bind(signal);
+    signal.throwIfAborted = () => { if (existsSync(first)) controller.abort(); checkAbort(); };
+    await assert.rejects(registered.execute({ prompt: 'stop', count: 2 }, execution(dir, signal)),
+      error => error.name === 'AbortError' && error.message.includes(first));
+    assert.deepEqual(await readdir(dir), ['part-1.png']);
+    assert.deepEqual(await readFile(first), png);
+    assert.equal(calls.length, 1);
+  }, { fileNameFormat: 'part-{index}' });
+});
+
+await check('an empty success response fails once without creating the destination', async () => {
+  await withGateway(() => Response.json({ data: [] }), async (dir, calls) => {
+    await assert.rejects(registered.execute({ prompt: 'empty', location: 'out' }, execution(dir)), /no images/i);
+    assert.deepEqual(await readdir(dir), []);
+    assert.equal(calls.length, 1);
+  });
+});
+
+await check('plain and structured errors preserve Chinese diagnostics without echoing credentials', async () => {
+  for (const reply of [
+    () => new Response('额度不足 Bearer test-token', { status: 400 }),
+    () => Response.json({ detail: '额度不足 sk-test' }, { status: 401 }),
+    () => Response.json({ message: '额度不足', data: [] }),
+    () => Response.json({ error: { message: '额度不足', code: 402 } }, { status: 400 }),
+  ]) {
+    await withGateway(reply, async (dir, calls) => {
+      await assert.rejects(registered.execute({ prompt: 'x' }, execution(dir)), (error) => {
+        assert.match(error.message, /额度不足/);
+        assert.doesNotMatch(error.message, /sk-test|test-token/);
+        return true;
+      });
+      assert.equal(calls.length, 1);
+    });
+  }
+});
+
+await check('a bad second entry rejects the batch before file 1 or the directory is written', async () => {
+  for (const bad of [null, {}, { b64_json: 'not valid!' }, { b64_json: 'dGV4dA==' }, { b64_json: [frame.b64_json] },
+    { b64_json: 'iVBORw0KGgo=' }, { b64_json: Buffer.from('<html><svg></svg></html>').toString('base64') }]) {
+    await withGateway(() => Response.json({ data: [frame, bad] }), async (dir, calls) => {
+      await assert.rejects(registered.execute({ prompt: 'batch', count: 2, location: 'out' }, execution(dir)), /Image 2/);
+      assert.deepEqual(await readdir(dir), []);
+      assert.equal(calls.length, 1);
+    });
+  }
+});
+
+await check('a mid-batch disk failure reports the saved path and preserves existing files without another request', async () => {
+  await withGateway(() => Response.json({ data: [frame, frame] }), async (dir, calls) => {
+    for (let i = 1; i <= 50; i++) await writeFile(join(dir, `part-2${i === 1 ? '' : `-${i}`}.png`), 'existing');
+    const saved = join(dir, 'part-1.png');
+    await assert.rejects(registered.execute({ prompt: 'batch', count: 2 }, execution(dir)), (error) => {
+      assert.match(error.message, /save failed/i);
+      assert.ok(error.message.includes(saved));
+      assert.match(error.message, /1 of 2/);
+      return true;
+    });
+    assert.deepEqual(await readFile(saved), png);
+    assert.equal(await readFile(join(dir, 'part-2.png'), 'utf8'), 'existing');
+    assert.equal(calls.length, 1);
+  }, { fileNameFormat: 'part-{index}' });
 });
 
 await check('a signal already aborted before the request is not reported as a cancelled generation', async () => {
@@ -986,6 +826,43 @@ await check('the caller signal cancels a request in flight', async () => {
   if (attempts !== 1) throw new Error(`a cancelled request was retried ${attempts} times`);
 });
 
+await check('a timed-out in-flight response is not retried or saved even if the transport resolves late', async () => {
+  const timeout = new AbortController();
+  await withGateway(() => {
+    timeout.abort(new DOMException('expired', 'TimeoutError'));
+    return Response.json({ data: [frame] });
+  }, async (dir, calls) => {
+    const clock = mock.method(AbortSignal, 'timeout', () => timeout.signal);
+    try {
+      await assert.rejects(registered.execute({ prompt: 'late' }, execution(dir)), { name: 'TimeoutError' });
+      assert.equal(calls.length, 1);
+      assert.deepEqual(await readdir(dir), []);
+    } finally { clock.mock.restore(); }
+  });
+});
+
+for (const stop of ['cancel', 'timeout']) {
+  await check(`${stop} during Retry-After interrupts the wait without another request`, async () => {
+    const caller = new AbortController();
+    const timeout = new AbortController();
+    await withGateway(() => Response.json({ error: 'busy' }, { status: 429, headers: { 'retry-after': '1' } }), async (dir, calls) => {
+      const clock = mock.method(AbortSignal, 'timeout', () => timeout.signal);
+      try {
+        const result = registered.execute({ prompt: 'wait' }, execution(dir, caller.signal));
+        await nextTurn();
+        assert.equal(calls.length, 1);
+        const start = performance.now();
+        if (stop === 'cancel') caller.abort();
+        else timeout.abort(new DOMException('expired', 'TimeoutError'));
+        await assert.rejects(result, { name: stop === 'cancel' ? 'AbortError' : 'TimeoutError' });
+        assert.ok(performance.now() - start < 500, 'waited for the full Retry-After');
+        assert.equal(calls.length, 1);
+        assert.equal(clock.mock.callCount(), 1);
+      } finally { clock.mock.restore(); }
+    });
+  });
+}
+
 await check('a transient failure is retried, and a permanent one is not', async () => {
   const original = globalThis.fetch;
   applyPlugin(Config({ secret: 'sk-test', outputDir }));
@@ -1019,19 +896,21 @@ await check('a transient failure is retried, and a permanent one is not', async 
 
 await check('the output declaration keeps text and metadata in step', async () => {
   const value = {
-    images: [{ index: 1, path: 'p.png', url: '/u', bytes: 10, mime: 'image/png', revisedPrompt: null }],
+    images: [{ index: 1, path: join(outputDir, 'p.png'), bytes: 10, mime: 'image/png' }],
+    savedTo: outputDir,
+    format: 'png',
     model: 'gpt-image-2.5-flare',
     size: 'auto',
     quality: 'auto',
     background: 'auto',
     requested: 1,
     returned: 1,
-    usageTokens: null,
   };
   const blocks = registered.output.render({ prompt: 'x' }, value);
   if (!blocks[0].text.includes('p.png')) throw new Error(blocks[0].text);
   const meta = registered.output.presentationMeta({ prompt: 'x' }, value);
-  if (meta.images[0].path !== 'p.png') throw new Error(JSON.stringify(meta));
+  assert.equal(meta.images[0].path, value.images[0].path);
+  assert.ok(blocks[0].text.includes(value.images[0].path));
   const presented = registered.presentResult({ prompt: 'x' }, { content: blocks, isError: false, meta });
   if (!presented.content[0].text.includes('p.png')) throw new Error(JSON.stringify(presented));
 });
@@ -1041,9 +920,6 @@ await check('a failed call is left to the error card', () => {
     throw new Error('a failure produced a success card');
   }
 });
-
-const written = await readFile(join(outputDir, firstFileName));
-if (written.byteLength !== png.byteLength) throw new Error('the written file changed on read');
 
 const failures = results.filter((line) => line.startsWith('FAIL'));
 console.log(['live contract', ...results].join('\n'));
