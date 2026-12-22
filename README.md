@@ -303,6 +303,8 @@ dsh-image-gen-plugin/
 ### 2.1.1
 
 - **放宽 DSH 兼容上限**：`engines.dsh` 与 `@deepseek-ai/dsh-tools` peer 从 `>=0.2.1-rc.2 <=0.3.0` 改为 `>=0.2.1-rc.2 <0.4.0`。0.3 这一行的后续预发布与正式版都能直接安装，`0.4.0` 起拒绝。
+- 对照最新 DSH 源码（0.3.0-rc.4 及其后的 master）复核：`defineTool`、`ctx.tools.register`、`settings.section`、`tool.call.toolview`、locale、`ctx.remote.settings`、`remote.desktopFiles`、`exec.agent.session.header.cwd` 与 `api/file` 仍保持兼容，没有需要修改插件代码的变化。
+- 实测：把 `DSH_PACKAGE_ROOT` 指向 0.3.0-rc.4 的安装后，Host、Client、Live、Pressure 四套自检全部通过，与 0.3.0-rc.2 的结果一致。
 
 ### 2.1.0
 
