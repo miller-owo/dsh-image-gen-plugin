@@ -37,7 +37,7 @@ function chunk(type, data) {
   return Buffer.concat([length, body, crc]);
 }
 
-function tinyPng({ width = 8, height = 8, alpha = false, fill = 0x40 } = {}) {
+function tinyPng({ width = 8, height = 8, alpha = false, fill = 0x40, level } = {}) {
   const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(width * (alpha ? 4 : 3), fill)]);
   const raw = Buffer.concat(Array.from({ length: height }, () => row));
   const ihdr = Buffer.alloc(13);
@@ -48,7 +48,7 @@ function tinyPng({ width = 8, height = 8, alpha = false, fill = 0x40 } = {}) {
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr),
-    chunk('IDAT', deflateSync(raw)),
+    chunk('IDAT', deflateSync(raw, { level })),
     chunk('IEND', Buffer.alloc(0)),
   ]);
 }
@@ -908,6 +908,22 @@ await check('plain and structured errors preserve Chinese diagnostics without ec
       assert.equal(calls.length, 1);
     });
   }
+});
+
+await check('large PNG responses survive unoptimized RegExp execution and save exactly once', async () => {
+  const bytes = tinyPng({ width: 1536, height: 1024, level: 0 });
+  const text = bytes.toString('base64');
+  const wrapped = text.slice(0, 76) + '\r\n' + text.slice(76);
+  await withGateway(() => Response.json({ data: [{ b64_json: wrapped }] }), async (dir, calls) => {
+    const result = await registered.execute({ prompt: 'large', resolution: '1536x1024' }, execution(dir));
+    assert.equal(calls.length, 1);
+    assert.equal(result.images.length, 1);
+    assert.ok((await readFile(result.images[0].path)).equals(bytes));
+    assert.equal((await readdir(dir)).length, 1);
+  });
+  const { decodeImage } = await import('../index.js');
+  assert.throws(() => decodeImage(text.slice(0, -4) + 'A!AA', 'Image 2'), /Image 2 is not valid base64/);
+  assert.throws(() => decodeImage(' '.repeat(5 * 1024 * 1024), 'Image 1'), /without base64 data/);
 });
 
 await check('a bad second entry rejects the batch before file 1 or the directory is written', async () => {

@@ -1665,6 +1665,14 @@ await check('a half-written argument document is salvaged without inventing fiel
   if (listed.includes('背景:')) throw new Error('a background nobody wrote was invented');
 });
 
+await check('a huge incomplete argument cannot overflow or hide the streamed prompt', () => {
+  const prompt = '猫说："你好"\nC:\\images';
+  const raw = JSON.stringify({ prompt }).slice(0, -1) + ',"location":"' + 'a'.repeat(10_000_000) + '\\';
+  const card = renderCard({ phase: 'preparing', block: { argsRaw: raw } });
+  assert.equal(promptTextOf(card), prompt);
+  assert.ok(findByType('div', { role: 'progressbar' }));
+});
+
 await check('the running card falls back to argsRaw without the arguments hook', () => {
   const running = renderCard({
     phase: 'preparing',

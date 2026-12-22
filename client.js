@@ -1895,15 +1895,27 @@ window.__ModuleLoader__.load({
 
     function parsePartialArgs(raw) {
       if (typeof raw !== 'string' || raw.length === 0) return null;
+      // Bound only the incomplete-JSON fallback. A 32k prompt can use six bytes per escape.
+      raw = raw.slice(0, 256 * 1024);
       const salvaged = {};
       for (const field of ['prompt', 'resolution', 'quality', 'format', 'complexity', 'background', 'location']) {
-        const pattern = new RegExp(String.raw`"` + field + String.raw`"\s*:\s*"((?:[^"\\]|\\.)*)"?`);
+        const pattern = new RegExp(`"${field}"\\s*:\\s*"`);
         const match = pattern.exec(raw);
         if (!match) continue;
+        const start = match.index + match[0].length;
+        let end = start;
+        while (end < raw.length && raw[end] !== '"') {
+          if (raw[end] === '\\') {
+            if (end + 1 === raw.length) break;
+            end++;
+          }
+          end++;
+        }
+        const fragment = raw.slice(start, end);
         try {
-          salvaged[field] = JSON.parse(`"${match[1]}"`);
+          salvaged[field] = JSON.parse(`"${fragment}"`);
         } catch {
-          salvaged[field] = match[1];
+          salvaged[field] = fragment;
         }
       }
       const number = /"count"\s*:\s*(\d+)/.exec(raw);

@@ -9,7 +9,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 export const name = 'image-generation';
 
 export const inject = ['tools'];
-export const Config = z.object({
+const configFields = {
   apiUrl: z.string().default('https://api.openai.com/v1').volatile(),
 
   secret: z.string().default('').volatile(),
@@ -37,7 +37,8 @@ export const Config = z.object({
   sendsModeration: z.boolean().default(true).volatile(),
   sendsOutputCompression: z.boolean().default(true).volatile(),
   sendsComplexity: z.boolean().default(true).volatile(),
-});
+};
+export const Config = z.object(configFields);
 
 const DEFAULT_OUTPUT_DIR = fileURLToPath(new URL('./assets/', import.meta.url));
 
@@ -148,15 +149,16 @@ export function presetSizes(limits = {}) {
   return sizes;
 }
 
-function plain(value) {
-  if (value === null || typeof value !== 'object') return value;
-  if (typeof value.get === 'function') return plain(value.get());
-  if (Array.isArray(value)) return value.map(plain);
-  return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, plain(child)]));
-}
-
 function effectiveConfig(config) {
-  const raw = plain(config) ?? {};
+  // All declared fields are scalars. Never walk arbitrary loader metadata or follow cycles.
+  const source = typeof config?.get === 'function' ? config.get() : config;
+  const raw = {};
+  for (const key of Object.keys(configFields)) {
+    const field = source?.[key];
+    const value = typeof field?.get === 'function' ? field.get() : field;
+    if (value != null && typeof value === 'object') fail(`Invalid image generation setting: ${key}.`);
+    raw[key] = value;
+  }
   return {
     apiUrl: String(raw.apiUrl ?? '').trim(),
     secret: String(raw.secret ?? '').trim(),
@@ -607,13 +609,16 @@ function sniffSvg(bytes) {
 }
 
 export function decodeImage(base64, label) {
-  const text = typeof base64 === 'string' ? base64.replace(/\s+/g, '') : '';
+  // Quantified matches over megabytes can exhaust V8's RegExp stack without optimization.
+  const text = typeof base64 === 'string' ? base64.replace(/\s/g, '') : '';
   if (!text) fail(`${label} arrived without base64 data.`);
 
   if (text.length > MAX_BASE64_CHARS) {
     fail(`${label} is ${text.length} base64 characters, far past the ${MAX_IMAGE_BYTES / 1024 / 1024}MB this plugin will write.`);
   }
-  if (text.length % 4 === 1 || (text.endsWith('=') && text.length % 4 !== 0) || !/^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
+  const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const payload = text.slice(0, text.length - padding);
+  if (!payload || text.length % 4 === 1 || (padding && text.length % 4 !== 0) || /[^A-Za-z0-9+/]/.test(payload)) {
     fail(`${label} is not valid base64; the gateway answered in an unexpected encoding.`);
   }
   const bytes = Buffer.from(text, 'base64');

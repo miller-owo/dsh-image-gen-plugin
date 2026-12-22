@@ -68,6 +68,20 @@ await check('a volatile field reaches the handler as a readable value', () => {
   if (resolved.model !== 'gpt-image-2.6-flare') throw new Error(resolved.model);
 });
 
+await check('config reads only declared scalar fields and preserves hot changes', () => {
+  const meta = {};
+  meta.self = meta;
+  const cfg = host.Config({ meta, sendsModeration: false });
+  let model = 'first';
+  cfg.model = { get: () => model };
+  assert.equal(host.effectiveConfig(cfg).model, 'first');
+  model = 'second';
+  assert.equal(host.effectiveConfig(cfg).model, 'second');
+  assert.equal(host.effectiveConfig(cfg).sendsModeration, false);
+  cfg.model = { get() { return this; } };
+  assert.throws(() => host.effectiveConfig(cfg), /Invalid.*model/);
+});
+
 await check('the endpoint rules accept the sizes Dasipaint accepts', () => {
   for (const size of ['1024x1024', '1536x1024', '2048x1152', '3840x2160', '1152x2048']) {
     if (host.parseSize(size, config) !== size) throw new Error(`rejected ${size}`);

@@ -46,6 +46,8 @@ try {
   run('replay.mjs', restricted, ['--prepare', workspace]);
   for (const file of suites) {
     if (file === 'client.mjs') run(file, restricted, ['--replay', workspace]);
+    // Simulate V8 falling back to unoptimized RegExp code in a busy Host.
+    else if (file === 'live.mjs') run(file, ['--no-regexp-optimization']);
     else run(file);
   }
   assert.equal(await readFile(sentinel, 'utf8'), original);

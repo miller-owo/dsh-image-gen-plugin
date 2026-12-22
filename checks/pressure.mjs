@@ -40,7 +40,7 @@ const expectNoCrash = (label, fn, sink) => {
   } catch (error) {
     const message = String(error?.message ?? error);
 
-    if (/Unexpected|TypeError|ReferenceError|Cannot read|is not a function|is not iterable/.test(message)) {
+    if (error instanceof RangeError || /Unexpected|TypeError|ReferenceError|Cannot read|is not a function|is not iterable/.test(message)) {
       sink.push(`${label}: ${message.slice(0, 90)}`);
     }
   }
@@ -155,7 +155,7 @@ await check('no malformed call argument can crash the generate entry point', asy
       await registered.execute(params, exec);
     } catch (error) {
       const message = String(error?.message ?? error);
-      if (/TypeError|ReferenceError|Cannot read|is not a function|is not iterable|Unexpected/.test(message)) {
+      if (error instanceof RangeError || /TypeError|ReferenceError|Cannot read|is not a function|is not iterable|Unexpected/.test(message)) {
         crashes.push(`generate(${JSON.stringify(params).slice(0, 40)}): ${message.slice(0, 90)}`);
       }
     }
