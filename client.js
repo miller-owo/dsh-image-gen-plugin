@@ -104,6 +104,7 @@ window.__ModuleLoader__.load({
       'sendsOutputCompression',
       'sendsComplexity',
     ];
+    const CONNECTION_LABELS = { apiUrl: 'labelApiUrl', secret: 'labelApiKey', model: 'labelModel' };
 
     const EN = {
       section: 'Image generation',
@@ -154,7 +155,7 @@ window.__ModuleLoader__.load({
       labelUser: 'User',
       hintUser: 'Legacy gateways only. A safety identifier takes priority.',
       labelOutputDir: 'Output directory',
-      hintOutputDir: 'If no location is specified, use this folder. Leave blank for the session workspace, then the plugin folder.',
+      hintOutputDir: 'Used when no location is specified. Relative paths start in the session workspace. Leave blank to use the workspace or, if unavailable, the plugin folder.',
       outputDirPlaceholder: 'leave empty for the session workspace',
       labelFileName: 'File name',
       hintFileName: 'Existing files are never overwritten. A number is added if the name is taken.',
@@ -305,7 +306,7 @@ window.__ModuleLoader__.load({
       labelUser: '用户标识',
       hintUser: '仅用于兼容旧网关，优先使用安全标识。',
       labelOutputDir: '输出目录',
-      hintOutputDir: '未指定保存位置时使用该目录。留空则优先使用会话工作区，其次是插件目录。',
+      hintOutputDir: '未指定保存位置时使用该目录。相对路径从会话工作区算起。留空则优先使用会话工作区，其次是插件目录。',
       outputDirPlaceholder: '留空使用会话工作区',
       labelFileName: '文件名',
       hintFileName: '遇到同名文件会自动追加数字，不会覆盖原图。',
@@ -828,7 +829,7 @@ window.__ModuleLoader__.load({
       return {
         apiUrl: typeof raw?.apiUrl === 'string' ? raw.apiUrl : '',
         secret: typeof raw?.secret === 'string' ? raw.secret : '',
-        model: typeof raw?.model === 'string' ? raw.model : '',
+        model: typeof raw?.model === 'string' ? raw.model : BUILTIN_MODELS[0],
         count: asNumber(raw?.count, 1),
         outputFormat: option(raw?.outputFormat, 'png'),
         outputCompression: asNumber(raw?.outputCompression, 100),
@@ -1098,7 +1099,7 @@ window.__ModuleLoader__.load({
 
         const errorTab = problem && (['safetyIdentifier', 'requestTimeoutSec', 'moderation'].includes(problem.name)
           ? 'advanced' : 'defaults');
-        const missing = !form.apiUrl.trim() ? 'apiUrl' : !form.secret.trim() ? 'secret' : null;
+        const missing = Object.keys(CONNECTION_LABELS).find(name => !form[name].trim());
         const focusField = (target, name) => {
           if (tab === target) root.current?.querySelector(`[name="${name}"]`)?.focus();
           else {
@@ -1223,7 +1224,7 @@ window.__ModuleLoader__.load({
                   : refreshing ? t('loading') : dirty && !busy ? t('unsaved') : null),
               missing && state.writable && !problem && !pending && !confirmReload ? h('button', {
                 type: 'button', className: 'ig-setup', onClick: () => focusField('connection', missing),
-              }, t('connectionNeeded').replace('{field}', t(missing === 'secret' ? 'labelApiKey' : 'labelApiUrl')), icon('arrow', 13)) : null,
+              }, t('connectionNeeded').replace('{field}', t(CONNECTION_LABELS[missing])), icon('arrow', 13)) : null,
               h('div', { className: 'ig-actions' },
                 h('button', { className: 'ig-btn', type: 'button', disabled: pending,
                   onClick: () => dirty ? setConfirmReload(true) : reload() }, icon('reload', 15), t('reload')),
@@ -1543,12 +1544,14 @@ window.__ModuleLoader__.load({
       }
     `;
 
-    // Only the most recently copied path should show a success notice.
+    // Clipboard actions compete across previews. Folder and copy notices compete within one preview.
+    let latestCopy = 0;
     let copiedPreview = null;
     // One instance per session/call/position/path. A retry also replaces the native img node,
     // so late events from the previous request can never settle a different load.
     class ImagePreview extends React.Component {
       state = { src: previewSource(this.props.path), status: 'loading', notice: null };
+      latestAction = 0;
       visible = false;
       autoRetried = false;
       remaining = SLOW_LOAD_MS;
@@ -1564,6 +1567,10 @@ window.__ModuleLoader__.load({
 
       componentDidMount() {
         this.active = true;
+        // React can reattach an instance after its request and success timer were disposed.
+        if (this.state.openingFolder || this.state.notice === 'copied') {
+          this.setState({ openingFolder: false, ...(this.state.notice === 'copied' ? { notice: null } : {}) });
+        }
         if (!this.state.src || !this.frame) return;
         const doc = this.frame.ownerDocument;
         const win = doc.defaultView;
@@ -1591,6 +1598,7 @@ window.__ModuleLoader__.load({
 
       componentWillUnmount() {
         this.active = false;
+        this.latestAction++;
         this.clearCopied();
         this.folderRequest?.abort();
         this.folderRequest = null;
@@ -1662,11 +1670,12 @@ window.__ModuleLoader__.load({
         this.pauseTimer();
         this.autoRetried = automatic;
         this.remaining = SLOW_LOAD_MS;
-        this.setState({ src: previewSource(this.props.path), status: 'loading', notice: null }, () => this.syncVisibility(false));
+        this.setState({ src: previewSource(this.props.path), status: 'loading' }, () => this.syncVisibility(false));
       }
 
       openFolder = async () => {
-        if (this.folderRequest) return;
+        if (!this.active || this.folderRequest) return;
+        const action = ++this.latestAction;
         this.clearCopied();
         const request = new AbortController();
         this.folderRequest = request;
@@ -1681,7 +1690,7 @@ window.__ModuleLoader__.load({
         }
         if (this.folderRequest !== request) return;
         this.folderRequest = null;
-        if (this.active) this.setState({ openingFolder: false, ...(notice ? { notice } : {}) });
+        if (this.active) this.setState({ openingFolder: false, ...(action === this.latestAction ? { notice } : {}) });
       };
 
       clearCopied = () => {
@@ -1692,16 +1701,21 @@ window.__ModuleLoader__.load({
       };
 
       copy = async () => {
+        if (!this.active) return;
+        const copy = ++latestCopy;
+        const action = ++this.latestAction;
+        copiedPreview?.clearCopied();
+        let notice = 'copied';
         try {
           await navigator.clipboard.writeText(this.props.path);
-          copiedPreview?.clearCopied();
-          if (!this.active) return;
-          copiedPreview = this;
-          this.setState({ notice: 'copied' });
-          this.copyTimer = setTimeout(this.clearCopied, 2000);
         } catch {
-          this.clearCopied();
-          if (this.active) this.setState({ notice: 'copyManually' });
+          notice = 'copyManually';
+        }
+        if (!this.active || copy !== latestCopy || action !== this.latestAction) return;
+        this.setState({ notice });
+        if (notice === 'copied') {
+          copiedPreview = this;
+          this.copyTimer = setTimeout(this.clearCopied, 2000);
         }
       };
 

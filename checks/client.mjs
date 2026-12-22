@@ -1124,17 +1124,40 @@ await check('reload confirms a dirty draft, cancellation and a failed read both 
   } finally { settingsApi.describe = original; }
 });
 
-await check('missing credentials link to connection without blocking unrelated defaults', async () => {
-  tree = mount();
-  await settle();
-  for (const [name, label] of [['secret', 'API 密钥'], ['apiUrl', 'API 地址']]) {
+await check('a missing model inherits the host default while an explicitly cleared model stays empty', async () => {
+  const row = describeValue.namespaces[0];
+  const original = row.value;
+  try {
+    row.value = { ...original };
+    delete row.value.model;
+    tree = mount();
+    await settle();
+    const model = () => findByType('input', { name: 'model' }).props;
+    assert.equal(model().value, 'gpt-image-2.6-flare');
+    model().onChange({ target: { value: '' } });
+    tree = rerender();
+    assert.equal(model().value, '');
+    assert.ok(findByText('生成图片前，请先填写模型。'));
+  } finally { row.value = original; }
+});
+
+await check('missing connection fields link to their inputs without blocking unrelated defaults', async () => {
+  for (const [name, label] of [['secret', 'API 密钥'], ['apiUrl', 'API 地址'], ['model', '模型']]) {
+    tree = mount();
+    await settle();
     findByType('input', { name }).props.onChange({ target: { value: ' ' } });
     findByText('默认参数').props.onClick();
     tree = rerender();
     assert.equal(findByText('保存').props.disabled, false);
-    findByText(`生成图片前，请先填写${label}。`).props.onClick();
+    const setup = () => findByText(`生成图片前，请先填写${label}。`);
+    assert.ok(setup(), `missing setup link for ${name}`);
+    setup().props.onClick();
     tree = rerender();
     assert.equal(findByText('模型连接').props['aria-selected'], true);
+    let focused;
+    tree.props.ref.current = { querySelector: selector => ({ focus() { focused = selector; } }) };
+    setup().props.onClick();
+    assert.equal(focused, `[name="${name}"]`);
   }
 });
 

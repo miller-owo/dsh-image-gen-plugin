@@ -291,6 +291,107 @@ export async function runReplayChecks({ check, renderCard, previews, walk, setLo
     }
   });
 
+  for (const late of ['success', 'failure', 'unmounted']) {
+    await check(`a late clipboard ${late} cannot override the last clicked image`, async () => {
+      const original = navigator.clipboard;
+      const older = Promise.withResolvers();
+      renderCard(props('batch', { images: [...a.images, ...b.images] }));
+      const [first, second] = previews.map(preview => mount(preview));
+      try {
+        navigator.clipboard = { writeText: path => path === a.images[0].path ? older.promise : Promise.resolve() };
+        const pendingCopy = first.button('复制路径').onClick();
+        if (late === 'unmounted') first.close();
+        await second.button('复制路径').onClick();
+        if (late === 'failure') older.reject(new Error('denied'));
+        else older.resolve();
+        await pendingCopy;
+        assert.equal(second.preview.state.notice, 'copied');
+        assert.equal(first.preview.state.notice, null);
+      } finally {
+        if (first.preview.active) first.close();
+        second.close();
+        navigator.clipboard = original;
+      }
+    });
+  }
+
+  await check('a slow folder failure does not replace the manual copy field, or vice versa', async () => {
+    const original = navigator.clipboard;
+    renderCard(props('A', a));
+    const item = mount(previews[0]);
+    try {
+      const folder = Promise.withResolvers();
+      item.preview.props.revealImage = () => folder.promise;
+      const opening = item.button('打开文件夹').onClick();
+      navigator.clipboard = undefined;
+      await item.button('复制路径').onClick();
+      folder.resolve('folderFailed');
+      await opening;
+      assert.equal(item.preview.state.openingFolder, false);
+      assert.equal(all(item.preview.render(), 'input')[0]?.value, a.images[0].path);
+
+      const clipboard = Promise.withResolvers();
+      navigator.clipboard = { writeText: () => clipboard.promise };
+      const copying = item.button('复制路径').onClick();
+      await item.button('打开文件夹').onClick();
+      clipboard.resolve();
+      await copying;
+      assert.equal(item.preview.state.notice, 'folderFailed');
+    } finally {
+      navigator.clipboard = original;
+      item.close();
+    }
+  });
+
+  await check('reattaching the same preview drops a cancelled folder request and ignores its old copy', async () => {
+    const original = navigator.clipboard;
+    const clipboard = Promise.withResolvers();
+    const folder = Promise.withResolvers();
+    renderCard(props('A', a));
+    const preview = previews[0];
+    let item = mount(preview);
+    try {
+      preview.props.revealImage = () => folder.promise;
+      const opening = item.button('打开文件夹').onClick();
+      navigator.clipboard = { writeText: () => clipboard.promise };
+      const copying = item.button('复制路径').onClick();
+      item.close();
+      item = mount(preview);
+      folder.resolve('folderFailed');
+      clipboard.resolve();
+      await Promise.all([opening, copying]);
+      assert.ok(item.button('打开文件夹').onClick);
+      assert.equal(preview.state.notice, null);
+    } finally {
+      navigator.clipboard = original;
+      item.close();
+    }
+  });
+
+  await check('reattaching keeps a completed manual copy field while clearing an older folder request', async () => {
+    const original = navigator.clipboard;
+    const folder = Promise.withResolvers();
+    renderCard(props('A', a));
+    const preview = previews[0];
+    let item = mount(preview);
+    try {
+      preview.props.revealImage = () => folder.promise;
+      const opening = item.button('打开文件夹').onClick();
+      navigator.clipboard = undefined;
+      await item.button('复制路径').onClick();
+      assert.equal(preview.state.notice, 'copyManually');
+      item.close();
+      item = mount(preview);
+      folder.resolve('folderFailed');
+      await opening;
+      assert.ok(item.button('打开文件夹').onClick);
+      assert.equal(all(preview.render(), 'input')[0]?.value, a.images[0].path);
+    } finally {
+      navigator.clipboard = original;
+      item.close();
+    }
+  });
+
   await check('copy and sidebar actions retain the original path after a preview failure', async () => {
     const opened = [];
     const copied = [];
@@ -311,6 +412,8 @@ export async function runReplayChecks({ check, renderCard, previews, walk, setLo
       const [field] = all(item.preview.render(), 'input');
       assert.ok(field.readOnly);
       assert.equal(field.value, opened[0]);
+      item.button('重试').onClick();
+      assert.equal(all(item.preview.render(), 'input')[0]?.value, opened[0]);
     } finally {
       navigator.clipboard = original;
       item.close();

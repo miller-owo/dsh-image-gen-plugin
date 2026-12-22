@@ -291,6 +291,40 @@ await check('the request body is exactly what the endpoint expects', () => {
   if ('safety_identifier' in body) throw new Error('an empty safety identifier was sent');
 });
 
+await check('generation and edit paths precede the original gateway query, without a fragment', async () => {
+  const base = 'https://gateway.invalid/models/a%2Fb/v1';
+  const query = '?api-version=1&tag=a%2Fb&tag=z+';
+  await withGateway(null, async (dir, calls) => {
+    await writeFile(join(dir, 'original.png'), png);
+    await registered.execute({ prompt: 'new' }, execution(dir));
+    await registered.execute({ prompt: 'edit', images: ['original.png'] }, execution(dir));
+    assert.deepEqual(calls.map(call => call.url), [`${base}/images/generations${query}`, `${base}/images/edits${query}`]);
+    assert.equal(calls[0].init.headers.authorization, 'Bearer sk-test');
+    assert.equal(JSON.parse(calls[0].init.body).model, 'example');
+  }, { apiUrl: `${base}//${query}#section`, secret: ' sk-test ', model: ' example ' });
+});
+
+for (const [field, value, reason, kind = 'blank'] of [
+  ['secret', ' \t ', /API key/i], ['model', '   ', /model/i], ['apiUrl', '   ', /API URL/i],
+  ['apiUrl', 'not a URL?key=private-value', /API URL/i, 'malformed'],
+  ['apiUrl', 'https:///v1', /API URL/i, 'missing host'],
+  ['apiUrl', 'https:/gateway.invalid/v1', /API URL/i, 'missing slash'],
+  ['apiUrl', 'https://gateway.\ninvalid/v1', /API URL/i, 'embedded newline'],
+  ['apiUrl', 'file:///private-value', /API URL/i, 'non-HTTP'],
+  ['apiUrl', 'https://user:private-value@gateway.invalid/v1', /API URL/i, 'embedded credentials'],
+]) {
+  await check(`invalid ${field} (${kind}) never reaches the gateway`, async () => {
+    await withGateway(null, async (dir, calls) => {
+      await assert.rejects(registered.execute({ prompt: 'x' }, execution(dir)), error => {
+        assert.match(error.message, reason);
+        assert.doesNotMatch(error.message, /private-value/);
+        return true;
+      });
+      assert.equal(calls.length, 0);
+    }, { [field]: value });
+  });
+}
+
 await check('passing a source image switches the call to the edit endpoint', async () => {
 
   const dir = await mkdtemp(join(tmpdir(), 'dsh-edit-'));
@@ -411,6 +445,16 @@ await check('svg output writes the vector document and records its original path
   await rm(dir, { recursive: true, force: true });
 });
 
+await check('SVG ignores a multi-image default, not an explicit count or the next PNG default', async () => {
+  await withGateway(null, async (dir, calls) => {
+    const run = params => registered.execute({ prompt: 'icon', ...params }, execution(dir));
+    assert.equal((await run({ format: 'svg' })).requested, 1);
+    await assert.rejects(run({ format: 'svg', count: 2 }), /one image per call/);
+    assert.equal((await run({ format: 'png' })).requested, 4);
+    assert.deepEqual(calls.map(call => JSON.parse(call.init.body).n), [1, 4]);
+  }, { count: 4 });
+});
+
 await check('a markup edit carries the overlay, the plan level, and the safety identifier', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-markup-live-'));
   const sourcePath = join(dir, 'kitchen.png');
@@ -470,6 +514,83 @@ await check('a missing source image fails before any request leaves', async () =
   globalThis.fetch = original;
   if (called) throw new Error('a request was sent for a missing source image');
   if (!/not found/i.test(message)) throw new Error(message);
+});
+
+const tinyJpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z', 'base64');
+const tinyGif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
+
+await check('small GIF, JPEG and WebP sources are sent unchanged, but not truncated copies', async () => {
+  await withGateway(null, async (dir, calls) => {
+    const images = ['small.gif', 'small.jpg', 'small.webp'];
+    const bytes = [tinyGif, tinyJpeg, Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64')];
+    for (const [i, image] of images.entries()) await writeFile(join(dir, image), bytes[i]);
+    await registered.execute({ prompt: 'edit', images }, execution(dir));
+    assert.equal(calls.length, 1);
+    for (const data of bytes) {
+      assert.ok(calls[0].init.body.includes(data));
+      await writeFile(join(dir, 'truncated'), data.subarray(0, -2));
+      await assert.rejects(registered.execute({ prompt: 'edit', images: ['truncated'] }, execution(dir)), /source image.*truncated/i);
+      assert.equal(calls.length, 1);
+    }
+  });
+});
+
+await check('JPEG marker padding is legal, but an embedded thumbnail cannot complete a truncated main image', async () => {
+  await withGateway(null, async (dir, calls) => {
+    const file = join(dir, 'photo.jpg');
+    const edit = () => registered.execute({ prompt: 'edit', images: [file] }, execution(dir));
+    const sof = tinyJpeg.indexOf(Buffer.from([0xff, 0xc0]));
+    const padded = Buffer.concat([tinyJpeg.subarray(0, sof), Buffer.from([0xff]), tinyJpeg.subarray(sof)]);
+    await writeFile(file, padded);
+    await edit();
+    assert.ok(calls[0].init.body.includes(padded));
+    const comment = Buffer.from([0xff, 0xfe, 0, tinyJpeg.length + 2]);
+    await writeFile(file, Buffer.concat([tinyJpeg.subarray(0, 2), comment, tinyJpeg, tinyJpeg.subarray(2, -2)]));
+    await assert.rejects(edit(), /source image/i);
+    assert.equal(calls.length, 1);
+  });
+});
+
+await check('a GIF trailer byte inside a data block is not the end of the file', async () => {
+  await withGateway(null, async (dir, calls) => {
+    const file = join(dir, 'cut.gif');
+    // Start a second image and stop inside its data block, after a literal 0x3b.
+    const frame = tinyGif.subarray(19, -5);
+    await writeFile(file, Buffer.concat([tinyGif.subarray(0, -1), frame, Buffer.from([2, 8, 0x3b])]));
+    await assert.rejects(registered.execute({ prompt: 'edit', images: [file] }, execution(dir)), /source image/i);
+    assert.equal(calls.length, 0);
+  });
+});
+
+await check('a GIF palette and a metadata-only WebP cannot stand in for image frames', async () => {
+  await withGateway(null, async (dir, calls) => {
+    const palette = Buffer.concat([tinyGif.subarray(0, 13), Buffer.from(Array.from({ length: 768 }, (_, i) => i >> 1))]);
+    palette[10] = 0xf7;
+    const metadata = Buffer.alloc(38);
+    metadata.write('RIFF');
+    metadata.writeUInt32LE(30, 4);
+    metadata.write('WEBPVP8X', 8);
+    metadata.writeUInt32LE(10, 16);
+    metadata.write('XMP ', 30);
+    for (const data of [palette, metadata]) {
+      await writeFile(join(dir, 'no-frame'), data);
+      await assert.rejects(registered.execute({ prompt: 'edit', images: ['no-frame'] }, execution(dir)), /source image/i);
+    }
+    assert.equal(calls.length, 0);
+  });
+});
+
+await check('truncated edit inputs are named and refused before any upload, even after a valid source', async () => {
+  await withGateway(null, async (dir, calls) => {
+    await writeFile(join(dir, 'first.png'), png);
+    for (const bytes of [png.subarray(0, 8), png.subarray(0, -12), Buffer.from([0xff, 0xd8, 0xff]),
+      Buffer.from('GIF89a'), Buffer.from('RIFF0000WEBP')]) {
+      await writeFile(join(dir, 'broken.jpg'), bytes);
+      await assert.rejects(registered.execute({ prompt: 'edit', images: ['first.png', 'broken.jpg'] }, execution(dir)),
+        /source image.*broken\.jpg/i);
+    }
+    assert.equal(calls.length, 0);
+  });
 });
 
 await check('a mask without exactly one source image is refused', async () => {
@@ -722,12 +843,53 @@ await check('cancelling between file writes retains the first path and stops the
   }, { fileNameFormat: 'part-{index}' });
 });
 
+await check('an output path blocked by a file or containing NUL never starts generation', async () => {
+  await withGateway(null, async (dir, calls) => {
+    await writeFile(join(dir, 'occupied'), 'original');
+    const locations = ['occupied', 'occupied/sub/folder', 'bad\0name'];
+    if (process.platform === 'win32') locations.push('shots/NUL.1', 'bad*name', 'x'.repeat(256));
+    for (const location of locations) {
+      await assert.rejects(registered.execute({ prompt: 'new', location }, execution(dir)), /output directory/i);
+      assert.equal(calls.length, 0);
+    }
+    assert.deepEqual(await readdir(dir), ['occupied']);
+    assert.equal(await readFile(join(dir, 'occupied'), 'utf8'), 'original');
+  });
+});
+
+await check('an edit can override a blocked default and save the Chinese prompt in its session', async () => {
+  await withGateway(null, async (dir, calls) => {
+    await writeFile(join(dir, 'occupied.png'), png);
+    const edit = { prompt: '海边日落', images: ['occupied.png'] };
+    await assert.rejects(registered.execute(edit, execution(dir)), /output directory/i);
+    assert.equal(calls.length, 0);
+    const result = await registered.execute({ ...edit, location: '图集/今天' }, execution(dir));
+    assert.equal(result.images[0].path, join(dir, '图集', '今天', '海边日落.png'));
+    assert.deepEqual(await readFile(result.images[0].path), png);
+    assert.equal(calls.length, 1);
+  }, { outputDir: 'occupied.png', fileNameFormat: '{prompt}' });
+});
+
 await check('an empty success response fails once without creating the destination', async () => {
   await withGateway(() => Response.json({ data: [] }), async (dir, calls) => {
     await assert.rejects(registered.execute({ prompt: 'empty', location: 'out' }, execution(dir)), /no images/i);
     assert.deepEqual(await readdir(dir), []);
     assert.equal(calls.length, 1);
   });
+});
+
+await check('an echoed endpoint in a gateway error hides its query but preserves the diagnosis', async () => {
+  const query = '?version=1&sig=private-value';
+  const base = 'https://gateway.invalid/v1';
+  await withGateway(() => Response.json({ error: `额度不足: ${base}/images/generations${query}` }, { status: 400 }), async (dir, calls) => {
+    await assert.rejects(registered.execute({ prompt: 'new' }, execution(dir)), error => {
+      assert.match(error.message, /额度不足/);
+      assert.doesNotMatch(error.message, /private-value/);
+      return true;
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, `${base}/images/generations${query}`);
+  }, { apiUrl: base + query });
 });
 
 await check('plain and structured errors preserve Chinese diagnostics without echoing credentials', async () => {
@@ -798,13 +960,23 @@ await check('a signal already aborted before the request is not reported as a ca
   if (requests !== 0) throw new Error(`${requests} requests were sent for an already-cancelled call`);
 });
 
+await check('a cancelled edit stops before looking up any source or sending a request', async () => {
+  await withGateway(null, async (dir, calls) => {
+    await assert.rejects(registered.execute({ prompt: 'x', images: ['missing.png'] }, execution(dir, AbortSignal.abort())),
+      { name: 'AbortError', message: /before the request was sent/i });
+    assert.equal(calls.length, 0);
+  });
+});
+
 await check('the caller signal cancels a request in flight', async () => {
 
   const original = globalThis.fetch;
   let attempts = 0;
+  const started = Promise.withResolvers();
   globalThis.fetch = (_url, init) =>
     new Promise((_resolve, reject) => {
       attempts += 1;
+      started.resolve();
       if (init.signal.aborted) {
         reject(new Error('aborted'));
         return;
@@ -818,7 +990,7 @@ await check('the caller signal cancels a request in flight', async () => {
     (error) => error.message,
   );
 
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await Promise.race([started.promise, pending]);
   controller.abort();
   const message = await pending;
   globalThis.fetch = original;
@@ -845,10 +1017,15 @@ for (const stop of ['cancel', 'timeout']) {
   await check(`${stop} during Retry-After interrupts the wait without another request`, async () => {
     const caller = new AbortController();
     const timeout = new AbortController();
-    await withGateway(() => Response.json({ error: 'busy' }, { status: 429, headers: { 'retry-after': '1' } }), async (dir, calls) => {
+    const started = Promise.withResolvers();
+    await withGateway(() => {
+      started.resolve();
+      return Response.json({ error: 'busy' }, { status: 429, headers: { 'retry-after': '1' } });
+    }, async (dir, calls) => {
       const clock = mock.method(AbortSignal, 'timeout', () => timeout.signal);
       try {
         const result = registered.execute({ prompt: 'wait' }, execution(dir, caller.signal));
+        await Promise.race([started.promise, result]);
         await nextTurn();
         assert.equal(calls.length, 1);
         const start = performance.now();

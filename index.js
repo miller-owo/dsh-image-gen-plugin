@@ -1,6 +1,6 @@
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { access, constants, lstat, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { basename, isAbsolute, join, normalize, resolve } from 'node:path';
+import { basename, dirname, join, parse, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
@@ -159,7 +159,7 @@ function effectiveConfig(config) {
   const raw = plain(config) ?? {};
   return {
     apiUrl: String(raw.apiUrl ?? '').trim(),
-    secret: String(raw.secret ?? ''),
+    secret: String(raw.secret ?? '').trim(),
     model: String(raw.model ?? 'gpt-image-2.6-flare').trim(),
     count: Number(raw.count ?? 1),
     outputFormat: String(raw.outputFormat ?? 'png').trim(),
@@ -313,35 +313,45 @@ function safeFileName(name) {
   return cleaned || 'image.png';
 }
 
-async function readEditInput(raw, cwd, label) {
+function checkBeforeRequest(signal) {
+  if (signal?.aborted) {
+    throw new DOMException('This call was cancelled before the request was sent, so no generation was started.', 'AbortError');
+  }
+}
+
+async function readEditInput(raw, cwd, label, signal) {
+  checkBeforeRequest(signal);
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (!value) fail(`${label} needs a file path.`);
   const path = resolve(cwd ?? process.cwd(), value);
-  let info;
+  let bytes;
   try {
-    info = await stat(path);
+    const info = await stat(path);
+    if (!info.isFile()) fail(`${label} is not a file: ${path}`);
+    if (!info.size) fail(`${label} is empty: ${path}`);
+    if (info.size > MAX_SOURCE_BYTES) fail(`${label} exceeds ${MAX_SOURCE_BYTES / 1024 / 1024}MB: ${path}`);
+    bytes = await readFile(path, { signal });
   } catch (error) {
+    checkBeforeRequest(signal);
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') fail(`${label} not found: ${path}`);
     throw error;
   }
-  if (!info.isFile()) fail(`${label} is not a file: ${path}`);
-  if (!info.size) fail(`${label} is empty: ${path}`);
-  if (info.size > MAX_SOURCE_BYTES) fail(`${label} exceeds ${MAX_SOURCE_BYTES / 1024 / 1024}MB: ${path}`);
-  const bytes = await readFile(path);
+  checkBeforeRequest(signal);
   if (bytes.length > MAX_SOURCE_BYTES) fail(`${label} exceeds ${MAX_SOURCE_BYTES / 1024 / 1024}MB: ${path}`);
   return { path, bytes, name: safeFileName(path) };
 }
 
-async function readSourceImages(paths, cwd) {
+async function readSourceImages(paths, cwd, signal) {
   if (!Array.isArray(paths) || paths.length === 0) return [];
   if (paths.length > MAX_SOURCE_IMAGES) {
     fail(`An edit takes at most ${MAX_SOURCE_IMAGES} source images; ${paths.length} were given.`);
   }
   const sources = [];
   for (const entry of paths) {
-    const { bytes, name, path } = await readEditInput(entry, cwd, 'Source image');
+    const { bytes, name, path } = await readEditInput(entry, cwd, 'Source image', signal);
     const sniffed = sniffImage(bytes);
     if (!sniffed) fail(`Source image is not a PNG, JPEG, WebP, or GIF: ${path}`);
+    checkSourceImage(bytes, sniffed.format, path);
     sources.push({ bytes, name, mime: sniffed.mime });
   }
   return sources;
@@ -372,6 +382,33 @@ function pngHeader(bytes) {
   return null;
 }
 
+// Read the main frame, not a thumbnail inside an APP/COM segment. A JPEG marker can
+// have multiple 0xff fill bytes. Header-only callers do not need a complete scan.
+function jpegDimensions(bytes, requireScan = false) {
+  let dimensions = null;
+  let offset = 2;
+  while (offset < bytes.length) {
+    if (bytes[offset] !== 0xff) return null;
+    while (bytes[offset] === 0xff) offset++;
+    const marker = bytes[offset++];
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (marker === 0xd9 || offset + 2 > bytes.length) return null;
+    const length = bytes.readUInt16BE(offset);
+    if (length < 2 || offset + length > bytes.length) return null;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (length < 8) return null;
+      dimensions = { width: bytes.readUInt16BE(offset + 5), height: bytes.readUInt16BE(offset + 3) };
+      if (!requireScan) return dimensions;
+    }
+    offset += length;
+    if (marker === 0xda) {
+      // The end marker must follow the main scan header and at least one byte of image data.
+      return length >= 6 && bytes.lastIndexOf(Buffer.from([0xff, 0xd9])) > offset ? dimensions : null;
+    }
+  }
+  return null;
+}
+
 function imageDimensions(bytes) {
   try {
     const png = pngHeader(bytes);
@@ -382,28 +419,7 @@ function imageDimensions(bytes) {
       return { width: bytes.readUInt16LE(6), height: bytes.readUInt16LE(8) };
     }
 
-    if (sniffed?.format === 'jpeg') {
-      let offset = 2;
-      while (offset + 9 < bytes.byteLength) {
-        if (bytes[offset] !== 0xff) {
-          offset += 1;
-          continue;
-        }
-        const marker = bytes[offset + 1];
-        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-          offset += 2;
-          continue;
-        }
-        const length = bytes.readUInt16BE(offset + 2);
-        const isFrameHeader =
-          marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-        if (isFrameHeader) {
-          return { width: bytes.readUInt16BE(offset + 7), height: bytes.readUInt16BE(offset + 5) };
-        }
-        offset += 2 + length;
-      }
-      return null;
-    }
+    if (sniffed?.format === 'jpeg') return jpegDimensions(bytes);
 
     if (sniffed?.format === 'webp' && bytes.byteLength >= 25) {
       const chunk = bytes.toString('latin1', 12, 16);
@@ -424,10 +440,58 @@ function imageDimensions(bytes) {
   return null;
 }
 
-async function readOverlay(raw, firstSource, cwd, kind) {
+function hasGifFrames(bytes) {
+  if (!/^GIF8[79]a/.test(bytes.toString('latin1', 0, 6))) return false;
+  const paletteBytes = flags => flags & 0x80 ? 3 * (2 << (flags & 7)) : 0;
+  let offset = 13 + paletteBytes(bytes[10]);
+  let hasFrame = false;
+  while (offset < bytes.length) {
+    const block = bytes[offset++];
+    if (block === 0x3b) return hasFrame;
+    if (block === 0x2c) {
+      // Image descriptor, optional local palette and LZW minimum code size.
+      offset += 9 + paletteBytes(bytes[offset + 8]) + 1;
+      if (!bytes[offset]) return false;
+      hasFrame = true;
+    } else if (block === 0x21) {
+      offset++; // Extension label.
+    } else return false;
+    // Both block types carry length-prefixed sub-blocks. A 0x3b inside one is not a trailer.
+    while (bytes[offset]) offset += 1 + bytes[offset];
+    offset++;
+  }
+  return false;
+}
+
+function hasWebpFrames(bytes) {
+  const end = bytes.readUInt32LE(4) + 8;
+  if (end > bytes.length) return false;
+  let offset = 12;
+  let hasFrame = false;
+  while (offset + 8 <= end) {
+    const type = bytes.toString('latin1', offset, offset + 4);
+    const length = bytes.readUInt32LE(offset + 4);
+    if ((type === 'VP8 ' && length > 10) || (type === 'VP8L' && length > 5) || (type === 'ANMF' && length > 24)) {
+      hasFrame = true;
+    }
+    offset += 8 + length + (length & 1); // RIFF chunks are padded to even lengths.
+  }
+  return hasFrame && offset === end;
+}
+
+// Basic container checks only, not a pixel decoder. PNG dimensions already require IDAT and IEND.
+function checkSourceImage(bytes, format, path) {
+  const size = format === 'jpeg' ? jpegDimensions(bytes, true) : imageDimensions(bytes);
+  if (!size?.width || !size.height) fail(`Cannot determine source image dimensions or verify image data: ${path}`);
+  if ((format === 'gif' && !hasGifFrames(bytes)) || (format === 'webp' && !hasWebpFrames(bytes))) {
+    fail(`Source image is an incomplete or invalid ${format.toUpperCase()}: ${path}`);
+  }
+}
+
+async function readOverlay(raw, firstSource, cwd, kind, signal) {
   const isMask = kind === 'mask';
   const label = isMask ? 'Mask' : 'Markup overlay';
-  const { path, name, bytes } = await readEditInput(raw, cwd, label);
+  const { path, name, bytes } = await readEditInput(raw, cwd, label, signal);
   const header = pngHeader(bytes);
   if (!header) fail(`${label} must be a PNG: ${path}`);
   // A color-key/palette transparency hint isn't a per-pixel alpha channel for a mask.
@@ -443,8 +507,8 @@ async function readOverlay(raw, firstSource, cwd, kind) {
   return { bytes, name, mime: 'image/png', width: header.width, height: header.height };
 }
 
-function readMarkup(path, firstSource, cwd) {
-  return readOverlay(path, firstSource, cwd, 'markup');
+function readMarkup(path, firstSource, cwd, signal) {
+  return readOverlay(path, firstSource, cwd, 'markup', signal);
 }
 
 function filePart(chunks, boundary, partName, part, label) {
@@ -568,14 +632,6 @@ export function decodeImage(base64, label) {
   return { bytes, ...sniffed };
 }
 
-function slug(text, limit) {
-  const cleaned = String(text)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return cleaned.slice(0, limit) || 'image';
-}
-
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').replace('Z', '');
 
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 522, 524]);
@@ -614,20 +670,29 @@ async function postGeneration(url, apiKey, payload, signal) {
   return { ok: response.ok, status: response.status, body: parsed, text: parsed == null ? text : '', retryAfter: parseRetryAfter(response.headers) };
 }
 
-async function callImageApi(config, payload, signal) {
+function imageApiUrl(config, endpoint) {
   if (!config.apiUrl) fail('No API URL is configured. Set it in Settings, Image generation.');
   if (!config.secret) fail('No API key is configured. Set it in Settings, Image generation.');
-
-  if (signal?.aborted) {
-    throw new DOMException('This call was cancelled before the request was sent, so no generation was started.', 'AbortError');
+  if (!config.model) fail('No model is configured. Set it in Settings, Image generation.');
+  // WHATWG URL parsing alone can turn "https:///v1" into a request to a host named "v1".
+  const address = config.apiUrl;
+  const url = /^https?:\/\/[^/\\?#\s]/i.test(address) && !/[\u0000-\u001f\u007f\\]/u.test(address) && URL.parse(address);
+  if (!url || url.username || url.password) {
+    fail('Invalid API URL. Set an HTTP or HTTPS base URL without embedded credentials in Settings, Image generation.');
   }
+  url.pathname = url.pathname.replace(/\/+$/, '') + endpoint;
+  url.hash = '';
+  return url;
+}
 
-  const base = config.apiUrl.replace(/\/+$/, '');
-  const url = `${base}${payload.endpoint}`;
+async function callImageApi(config, url, payload, signal) {
+  checkBeforeRequest(signal);
   // Gateway and transport errors may echo the endpoint or Authorization header. Do not put
   // the configured key or bearer credentials into a durable tool/result.
-  const rejectResponse = (message) => fail(message.replace(/\bBearer\s+[^\s,;"']+/gi, 'Bearer [redacted]')
-    .replaceAll(config.secret, '[redacted]'));
+  const rejectResponse = (message) => {
+    const text = url.search ? message.replaceAll(url.search, '?[redacted]') : message;
+    fail(text.replace(/\bBearer\s+[^\s,;"']+/gi, 'Bearer [redacted]').replaceAll(config.secret, '[redacted]'));
+  };
   const timeoutMs = Math.min(2147483647, Math.round(Math.max(30, config.requestTimeoutSec || 600) * 1000));
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const attemptSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -643,7 +708,7 @@ async function callImageApi(config, payload, signal) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
 
     checkStopped();
-    const result = await postGeneration(url, config.secret, payload, attemptSignal);
+    const result = await postGeneration(url.href, config.secret, payload, attemptSignal);
     checkStopped();
     if (result.bodyError) {
       rejectResponse(`Image API answered HTTP ${result.status}, but the response body could not be read. Check the provider before retrying; the request may have completed.`);
@@ -679,36 +744,86 @@ async function callImageApi(config, payload, signal) {
 
 export function resolveOutputDir(config, location, workspace) {
   const requested = String(location ?? '').trim();
-  if (!requested) {
-    return workspace && !config.outputDir ? resolve(workspace) : outputDirOf(config);
+  if (requested) return resolve(workspace || outputDirOf(config), requested);
+  return workspace ? resolve(workspace, config.outputDir || '') : outputDirOf(config);
+}
+
+const RESERVED_DEVICE_NAME = /^(CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]) *(?=\.|$)/i;
+
+// Probe the nearest existing ancestor without creating anything before a billable request.
+// The real mkdir and exclusive writes below still handle changes after this check.
+async function checkOutputDir(dir, signal) {
+  if (/[\u0000-\u001f\u007f]/u.test(dir)) fail('Invalid output directory: paths cannot contain control characters.');
+  if (process.platform === 'win32') {
+    const parts = dir.slice(parse(dir).root.length).split('\\');
+    if (parts.some(part => /[<>:"|?*]|[. ]$/.test(part) || RESERVED_DEVICE_NAME.test(part) || part.length > 255)) {
+      fail(`Invalid Windows output directory: ${dir}`);
+    }
   }
-  return isAbsolute(requested)
-    ? normalize(requested)
-    : resolve(workspace ?? outputDirOf(config), requested);
+  let current = dir;
+  for (;;) {
+    checkBeforeRequest(signal);
+    let entry;
+    try {
+      entry = await lstat(current);
+    } catch (error) {
+      checkBeforeRequest(signal);
+      const parent = dirname(current);
+      if (error?.code !== 'ENOENT' || parent === current) fail(`Cannot inspect output directory: ${error.message}`);
+      current = parent;
+      continue;
+    }
+    try {
+      // Follow directory symlinks, but do not mistake a dangling link for an absent folder.
+      const info = entry.isSymbolicLink() ? await stat(current) : entry;
+      if (!info.isDirectory()) fail(`${current} is not a directory.`);
+      await access(current, constants.W_OK | constants.X_OK);
+    } catch (error) {
+      checkBeforeRequest(signal);
+      fail(`Cannot use output directory "${dir}": ${error.message}`);
+    }
+    return;
+  }
 }
 
 export const FILE_NAME_TOKENS = ['{time}', '{prompt}', '{index}', '{uniq}'];
 const DEFAULT_FILE_NAME_PATTERN = '{time}-{prompt}';
-
-const RESERVED_DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
-
 const MAX_STEM_CHARS = 120;
+const MAX_STEM_BYTES = 240; // Leave space for the collision suffix and extension on byte-limited filesystems.
+
+function clipName(text, maxUnits) {
+  let units = 0;
+  let bytes = 0;
+  for (const character of text) {
+    bytes += Buffer.byteLength(character);
+    if (units + character.length > maxUnits || bytes > MAX_STEM_BYTES) break;
+    units += character.length;
+  }
+  return text.slice(0, units).replace(/[-.\s]+$/g, '');
+}
+
+function slug(text) {
+  const cleaned = String(text).toLowerCase().normalize('NFC').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-/, '');
+  return clipName(cleaned, 60) || 'image';
+}
 
 export function applyNamePattern(pattern, { prompt, index }) {
   const source = String(pattern ?? '').trim() || DEFAULT_FILE_NAME_PATTERN;
-  const slugged = slug(prompt, 60);
+  const slugged = slug(prompt);
   const rendered = source
     .replaceAll('{time}', stamp())
     .replaceAll('{prompt}', slugged)
     .replaceAll('{index}', String(index))
     .replaceAll('{uniq}', randomUUID().slice(0, 8))
-    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f\p{Cs}]+/gu, '-')
     .replace(/-{2,}/g, '-')
     .replace(/^[-.\s]+|[-.\s]+$/g, '');
 
-  const base = (rendered || slugged || 'image').slice(0, MAX_STEM_CHARS).replace(/[-.\s]+$/g, '');
-  const safe = base || 'image';
-  return RESERVED_DEVICE_NAME.test(safe) ? `${safe}-image` : safe;
+  // Trimming after truncation can itself turn a long name into a device name.
+  const stem = clipName(rendered || slugged, MAX_STEM_CHARS) || 'image';
+  return RESERVED_DEVICE_NAME.test(stem)
+    ? clipName(stem.replace(RESERVED_DEVICE_NAME, '$1-image'), MAX_STEM_CHARS)
+    : stem;
 }
 
 async function writeExclusive(dir, stem, extension, bytes, signal) {
@@ -770,6 +885,8 @@ async function persistImages(config, data, prompt, outputDir, signal) {
 }
 
 async function generate(params, config, exec) {
+  const signal = exec?.signal;
+  checkBeforeRequest(signal);
   const prompt = String(params.prompt ?? '').trim();
   if (!prompt) throw new Error('A prompt is required.');
   if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`The prompt must stay under ${MAX_PROMPT_CHARS} characters.`);
@@ -777,7 +894,7 @@ async function generate(params, config, exec) {
   const format = normalizeFormat(params.format, config);
   const complexity = normalizeComplexity(params.complexity, config);
 
-  const count = Number(params.count ?? config.count ?? 1);
+  const count = Number(params.count ?? (format === 'svg' ? 1 : config.count));
   if (!Number.isInteger(count) || count < 1 || count > 10) {
     throw new Error('count must be an integer between 1 and 10.');
   }
@@ -821,25 +938,23 @@ async function generate(params, config, exec) {
   if (params.mask && format === 'gif') fail('GIF output cannot carry a mask; describe the change in the prompt instead.');
   if (params.markup && !sourcePaths.length) fail('A markup overlay edits the first source image; pass it in images as well.');
 
-  const sources = await readSourceImages(sourcePaths, workspace);
-  const mask = params.mask ? await readOverlay(params.mask, sources[0], workspace, 'mask') : null;
-  const markup = params.markup ? await readMarkup(params.markup, sources[0], workspace) : null;
-
+  const url = imageApiUrl(config, sourcePaths.length ? '/images/edits' : '/images/generations');
+  await checkOutputDir(outputDir, signal);
   const options = { format, complexity, frames, frameDurationMs };
+  let payload;
+  if (sourcePaths.length) {
+    const sources = await readSourceImages(sourcePaths, workspace, signal);
+    const mask = params.mask ? await readOverlay(params.mask, sources[0], workspace, 'mask', signal) : null;
+    const markup = params.markup ? await readMarkup(params.markup, sources[0], workspace, signal) : null;
+    const { fields } = buildEditForm(config, prompt, size, count, background, quality, sources, options);
+    payload = encodeMultipart(fields, sources, mask, markup);
+  } else {
+    const body = JSON.stringify(buildBody(config, prompt, size, count, background, quality, options));
+    payload = { body, contentType: 'application/json' };
+  }
 
-  const payload = sources.length
-    ? (() => {
-        const { fields } = buildEditForm(config, prompt, size, count, background, quality, sources, options);
-        const encoded = encodeMultipart(fields, sources, mask, markup);
-        return { endpoint: '/images/edits', ...encoded };
-      })()
-    : (() => {
-        const body = JSON.stringify(buildBody(config, prompt, size, count, background, quality, options));
-        return { endpoint: '/images/generations', body, contentType: 'application/json' };
-      })();
-
-  const { data, usage } = await callImageApi(config, payload, exec?.signal);
-  const { images, format: reportedFormat } = await persistImages(config, data, prompt, outputDir, exec?.signal);
+  const { data, usage } = await callImageApi(config, url, payload, signal);
+  const { images, format: reportedFormat } = await persistImages(config, data, prompt, outputDir, signal);
 
   return {
     images,

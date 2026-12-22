@@ -323,6 +323,31 @@ await check('a filename never lands on a reserved device name', () => {
   if (host.applyNamePattern('console', { prompt: 'x', index: 1 }) !== 'console') throw new Error('a safe name was rewritten');
 });
 
+await check('the prompt token preserves Unicode words and separates punctuation', () => {
+  const name = prompt => host.applyNamePattern('{prompt}', { prompt, index: 1 });
+  assert.equal(name('日落'), '日落');
+  assert.equal(name('海报：Café ２！'), '海报-café-２');
+  assert.equal(name('...'), 'image');
+});
+
+await check('a template cannot produce a device name with an extension or embed controls', () => {
+  const name = pattern => host.applyNamePattern(pattern, { prompt: 'x', index: 1 });
+  assert.equal(name('NUL.{index}'), 'NUL-image.1');
+  assert.equal(name('com1 .v1'), 'com1-image.v1');
+  assert.equal(name('NUL' + ' '.repeat(125) + 'x'), 'NUL-image');
+  assert.equal(name('CON' + '- '.repeat(64) + 'x'), 'CON-image');
+  assert.equal(name('poster..v1'), 'poster..v1');
+  assert.equal(name('a\r\nb\0c\x7fd'), 'a-b-c-d');
+});
+
+await check('long Unicode names fit a filesystem component and remain encodable as preview URLs', () => {
+  for (const pattern of ['海'.repeat(120), 'a'.repeat(119) + '🌠', 'NUL.' + '界'.repeat(100), '{prompt}']) {
+    const name = host.applyNamePattern(pattern, { prompt: 'a'.repeat(59) + '𠀀', index: 1 });
+    assert.ok(name.length <= 120 && Buffer.byteLength(name) <= 240);
+    assert.equal(decodeURIComponent(encodeURIComponent(name)), name);
+  }
+});
+
 await check('a filename stays inside the path budget', () => {
   if (host.applyNamePattern('{prompt}'.repeat(60), { prompt: 'abc', index: 1 }).length > 120) {
     throw new Error('a repeated token was not capped');
@@ -748,6 +773,21 @@ await check('location defaults to the workspace and resolves relative paths agai
     throw new Error('an absolute location was rewritten');
   }
 });
+
+await check('a relative default directory follows the session, not the host process', () => {
+  const workspace = join(tmpdir(), 'dsh-ws');
+  const configured = { ...config, outputDir: 'shots' };
+  assert.equal(host.resolveOutputDir(configured, undefined, workspace), join(workspace, 'shots'));
+  assert.equal(host.resolveOutputDir(configured, 'other', workspace), join(workspace, 'other'));
+  assert.equal(host.resolveOutputDir(configured, 'other'), join(process.cwd(), 'shots', 'other'));
+});
+
+if (process.platform === 'win32') {
+  await check('a rooted Windows location includes the session drive for native previews', () => {
+    assert.equal(host.resolveOutputDir(config, '/shots', 'E:\\session'), 'E:\\shots');
+    assert.equal(host.resolveOutputDir(config, 'D:/shots', 'E:\\session'), 'D:\\shots');
+  });
+}
 
 await check('an explicitly configured directory survives, and a missing workspace has a fallback', () => {
   const configured = { ...config, outputDir: join(tmpdir(), 'configured') };
