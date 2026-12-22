@@ -2,10 +2,9 @@
 
 ![dsh-image-gen-plugin](assets/dsh-image-gen-plugin-logo.png)
 
-一个 DeepSeek Harness 插件包，做两件事：
+这个 DeepSeek Harness 插件专注于 **GPT Image**，力求还原 **Codex 的生图体验**。在对话里描述想画的内容，或提供原图并说明要改哪里。Agent 会调用 `generate_image`，将结果保存到本地并直接在对话里展示。
 
-1. 给 Agent 注入一个 `generate_image` 工具：给提示词就能出图，并落盘到本机。
-2. 在「设置」里加一页「图片生成」：模型、接口地址、密钥、输出格式等都在这里配。
+在「设置 → 图片生成」中可以配置模型、接口地址、密钥和输出格式。
 
 **2.0.0 升级注意（破坏性变更）**：卡片改用生成时的绝对路径，取消 `images[].url` 和旧的文件、记录路由。调用脚本请读 `images[].path`。请一起更新 Host 和客户端，刷新已打开的 DSH 页面。已有结果只要保留了绝对路径就不需要迁移；只有旧网址的记录不能反查原件。
 
@@ -63,8 +62,10 @@ dsh plugin --profile web remove dsh-image-gen-plugin
 ## 使用
 
 1. **设置 → 图片生成**：填 API 地址、API 密钥，选模型。
-2. 新会话里对 Agent 说「画一只戴帽子的柯基」，它会调用 `generate_image`，图片落在输出目录里，聊天卡片上直接显示。
-3. 图生图就直接把源图路径给它，说清楚要改什么。
+2. 在新会话里试试「画一只在窗边晒太阳、歪头吐舌的小橘猫」。出图后可以直接预览、打开文件夹，或展开查看提示词和参数。
+3. 想继续改图，点「复制路径」，把路径发给 Agent 并说明修改要求，例如「把毯子换成浅蓝色，保留小猫的姿势和窗边的光线」。
+
+![对话中预览生成的小橘猫，右侧可打开文件夹、复制路径、查看提示词和参数](assets/gpt-image-preview.png)
 
 ## 工具参数
 
@@ -260,10 +261,13 @@ dsh-image-gen-plugin/
 ├── index.js              Host 侧：Config schema + generate_image 工具 + 结果元数据
 ├── client.js             浏览器侧：设置页 + 工具卡片（原生 JS，无构建）
 ├── icon.svg              插件管理页的图标
+├── screenshots.json      社区插件市场的预览图清单
 ├── show-prompt.mjs       打印模型实际读到的工具定义全文（不是测试，是查看器）
 ├── LICENSE               MIT
 ├── assets/               插件自己的资源目录
 │   ├── dsh-image-gen-plugin-logo.png   项目 logo
+│   ├── gpt-image-preview.png           对话生图示例
+│   ├── market-icon.png                 社区插件市场图标
 │   └── <生成的图>.png                   没有工作区或其他输出设置时的最后回退位置
 └── checks/               自检脚本，与插件运行无关
     ├── all.mjs           创建、运行并清理隔离测试副本
