@@ -296,6 +296,17 @@ const findByText = (text) => {
   return found;
 };
 
+const chooseTab = (label) => {
+  findByText(label).props.onClick();
+  tree = rerender();
+};
+
+const openSettingsTab = async (label) => {
+  tree = mount();
+  await settle();
+  chooseTab(label);
+};
+
 await check('the module registers itself under the package id', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   if (captured.id !== manifest.name) throw new Error(`${captured.id} != ${manifest.name}`);
@@ -329,8 +340,18 @@ await check('the first paint shows the loading line in the document language', (
   if (!JSON.stringify(tree).includes('正在读取设置')) throw new Error('missing loading line');
 });
 
+await check('theme settings is the first and default tab, with other tabs in their original order', async () => {
+  await settle();
+  const tabs = findAllByType('button', { role: 'tab' });
+  assert.deepEqual(tabs.map((button) => button.children[1]), ['主题设置', '模型连接', '默认参数', '文件保存', '高级设置']);
+  assert.equal(tabs[0].props['aria-selected'], true);
+  assert.equal(tabs[0].props['aria-controls'], findByType('div', { role: 'tabpanel', hidden: false }).props.id);
+  assert.equal(findByText('保存'), null);
+});
+
 await check('the form renders the stored values once describe resolves', async () => {
   await settle();
+  chooseTab('模型连接');
   const text = JSON.stringify(tree);
   if (!text.includes('图片生成')) throw new Error('title missing');
   if (!text.includes('gpt-image-2')) throw new Error('model missing');
@@ -363,14 +384,14 @@ await check('the stored key is shown, masked only until revealed', () => {
 });
 
 await check('png locks the compression slider', () => {
+  chooseTab('默认参数');
   const slider = findByType('input', { type: 'range' });
   if (!slider) throw new Error('no slider');
   if (slider.props.disabled !== true) throw new Error('slider stayed enabled');
 });
 
 await check('the GPT Image 2.6 models are offered as quick picks', async () => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('模型连接');
   const text = JSON.stringify(tree);
   for (const model of ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']) {
     if (!text.includes(model)) throw new Error(`${model} is not offered`);
@@ -384,8 +405,7 @@ const optionValues = (node) => {
 };
 
 await check('the complexity row offers the three planning levels', async () => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('默认参数');
   const select = findAllByType('select').find((node) => optionValues(node).includes('medium'));
   if (!select) throw new Error('no select offers a planning level');
   if (optionValues(select).join(',') !== 'auto,low,medium,high') throw new Error(optionValues(select).join(','));
@@ -401,8 +421,7 @@ await check('the complexity row offers the three planning levels', async () => {
 });
 
 await check('gif and svg are selectable and lock the compression slider', async () => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('默认参数');
   const formatSelect = findAllByType('select').find((node) => optionValues(node).includes('gif'));
   if (!formatSelect) throw new Error('the format select does not offer gif');
   if (!optionValues(formatSelect).includes('svg')) throw new Error('the format select does not offer svg');
@@ -422,8 +441,7 @@ await check('gif and svg are selectable and lock the compression slider', async 
 });
 
 await check('the safety identifier is editable and saved beside the legacy user field', async () => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('高级设置');
   const text = JSON.stringify(tree);
   if (!text.includes('hashed-42')) throw new Error('the stored safety identifier is not shown');
   if (!text.includes('安全标识')) throw new Error('the safety identifier row is missing');
@@ -461,8 +479,7 @@ await check('saving restates every field, the key included', async () => {
 });
 
 await check('a newly typed key becomes one secret write', async () => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('模型连接');
   mutations.length = 0;
   const password = findByType('input', { type: 'password' });
   if (!password) throw new Error('no key field');
@@ -487,8 +504,7 @@ await check('a revision conflict is explained and the form reloads', async () =>
   settingsApi.mutate = async () => {
     throw new Error('settings/conflict');
   };
-  tree = mount();
-  await settle();
+  await openSettingsTab('模型连接');
   const save = findByText('保存');
   await save.props.onClick();
   settingsApi.mutate = original;
@@ -501,8 +517,7 @@ await check('a wire settings/conflict reloads the current revision even without 
   const row = describeValue.namespaces[0];
   const revision = row.revision;
   try {
-    tree = mount();
-    await settle();
+    await openSettingsTab('模型连接');
     settingsApi.mutate = async () => {
       row.revision = 42;
       return { ok: false, error: { code: 'settings/conflict', message: 'version mismatch' } };
@@ -559,14 +574,14 @@ await check('a missing settings API says so instead of blanking the section', as
   effects = [];
   const rendered = local({ close: () => {} });
   const text = JSON.stringify(rendered);
-  assert.match(text, /毛玻璃配色/);
+  assert.match(text, /主题设置/);
+  assert.match(text, /"children":"生成动效"/);
   if (!text.includes('取不到设置 API')) throw new Error(text.slice(0, 200));
   if (!text.includes('undefined')) throw new Error('the diagnostic does not report what the probe returned');
 });
 
 await check('the filename pattern is editable and its tokens are offered', async () => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('文件保存');
   const field = findByType('input', { type: 'text', placeholder: '{time}-{prompt}' });
   if (!field) throw new Error('the filename field is missing');
   if (field.props.value !== '{time}-{prompt}') throw new Error(`value was ${field.props.value}`);
@@ -749,9 +764,19 @@ await check('glass motion is opt-in and reduced motion keeps the colors still', 
   assert.match(source, /\.ig-card \.ig-stars path \{[^}]*animation: dsh-ig-glint/);
 });
 
+await check('error text uses contrast-adjusted ink without recoloring its accents', () => {
+  assert.match(source, /--ig-danger-ink:\s*color-mix\(in srgb, var\(--ig-danger\) 82%, var\(--ig-ink\)\)/);
+  assert.match(source, /\.ig-empty \[role=alert\] \{ color: var\(--ig-danger-ink\)/);
+  assert.match(source, /\.ig-discard \{ color: var\(--ig-danger-ink\)/);
+  assert.match(source, /\[data-tone=error\] \{ color: var\(--ig-danger-ink\)/);
+  assert.match(source, /\.ig-dot \{[^}]*background: var\(--ig-danger\)/);
+  assert.match(source, /\[aria-invalid=true\] \{ border-color: var\(--ig-danger\)/);
+});
+
 await check('the generating glass uses a white base and theme-independent color washes', () => {
   const field = source.slice(source.indexOf('.ig-card .ig-flow {'), source.indexOf('.ig-card .ig-stars {'));
-  assert.match(field, /\.ig-flow\s*\{\s*background:\s*#fff;/i);
+  assert.match(source, /--ig-art-paper:\s*#fff;/i);
+  assert.match(field, /\.ig-flow\s*\{\s*background:\s*var\(--ig-art-paper\);/);
   assert.doesNotMatch(field, /var\(--ig-bg\)|#000|\bblack\b/i);
   for (const letter of ['a', 'b', 'c', 'd']) {
     assert.match(source, new RegExp(`\\.ig-wash-${letter} \\{ stroke: var\\(--ig-flow-${letter}\\); \\}`));
@@ -769,26 +794,32 @@ await check('glass colors switch immediately in settings and apply to the genera
     tree = mount();
     await settle();
     const swatches = () => findAllByType('button', { className: 'ig-swatch' });
-    assert.deepEqual(swatches().map((button) => button.props['aria-label']), ['琥珀', '海盐', '森林', '莓果']);
-    assert.equal(swatches().find((button) => button.props['aria-label'] === '琥珀').props['aria-pressed'], true);
-    swatches().find((button) => button.props['aria-label'] === '森林').props.onClick();
+    assert.deepEqual(swatches().map((button) => button.props['aria-label']), ['彩虹', '琥珀', '海盐', '森林', '莓果', '幻觉']);
+    assert.equal(swatches().find((button) => button.props['aria-label'] === '彩虹').props['aria-pressed'], true);
+    swatches().find((button) => button.props['aria-label'] === '幻觉').props.onClick();
     tree = rerender();
-    assert.equal(swatches().find((button) => button.props['aria-label'] === '森林').props['aria-pressed'], true);
-    assert.equal(swatches().find((button) => button.props['aria-label'] === '琥珀').props['aria-pressed'], false);
-    assert.equal(memory.get('dsh-image-gen-plugin.flow-palette'), 'forest');
+    assert.equal(swatches().find((button) => button.props['aria-label'] === '幻觉').props['aria-pressed'], true);
+    assert.equal(swatches().find((button) => button.props['aria-label'] === '彩虹').props['aria-pressed'], false);
+    assert.equal(memory.get('dsh-image-gen-plugin.flow-palette'), 'illusion');
     renderCard({ phase: 'preparing', block: { argsRaw: JSON.stringify({ prompt: 'palette' }) } });
     const card = findByType('div', { className: 'dsh-ig ig-card' });
-    assert.equal(card.props['data-flow-palette'], 'forest');
+    assert.equal(card.props['data-flow-palette'], 'illusion');
     assert.deepEqual(card.props.style, {
-      '--ig-flow-a': '#7fbb26', '--ig-flow-b': '#25b359', '--ig-flow-c': '#12a681', '--ig-flow-d': '#d9cf30',
+      '--ig-flow-a': '#6d28d9', '--ig-flow-b': '#a855f7', '--ig-flow-c': '#4f46e5', '--ig-flow-d': '#e879f9',
     });
+    setLocale('en-US');
     tree = mount();
     await settle();
+    assert.equal(findByType('div', { id: 'image-settings-test-palette' }).children, 'Generation animation');
+    assert.equal(swatches()[0].props['aria-label'], 'Rainbow');
+    assert.equal(swatches().find((button) => button.props['aria-label'] === 'Illusion').props['aria-pressed'], true);
+    setLocale('zh-CN');
+    tree = rerender();
     swatches().find((button) => button.props['aria-label'] === '琥珀').props.onClick();
     tree = rerender();
     assert.equal(memory.get('dsh-image-gen-plugin.flow-palette'), 'amber');
     const key = 'dsh-image-gen-plugin.flow-palette';
-    for (const [stored, selected] of [['ocean', '海盐'], ['invalid', '琥珀']]) {
+    for (const [stored, selected] of [['ocean', '海盐'], ['amber', '琥珀'], ['invalid', '彩虹']]) {
       memory.set(key, stored);
       window.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea: globalThis.localStorage }));
       tree = rerender();
@@ -796,8 +827,139 @@ await check('glass colors switch immediately in settings and apply to the genera
       assert.equal(memory.get(key), stored);
     }
   } finally {
+    setLocale('zh-CN');
     if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage);
     else delete globalThis.localStorage;
+  }
+});
+
+await check('theme switches immediately, persists independently and keeps the original palette', async () => {
+  const key = 'dsh-image-gen-plugin.theme';
+  const paletteKey = 'dsh-image-gen-plugin.flow-palette';
+  const memory = new Map();
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const storage = { getItem: (name) => memory.get(name) ?? null, setItem: (name, value) => memory.set(name, value) };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+  const sync = (key, storageArea = storage) => window.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea }));
+  const settings = () => {
+    assert.equal(tree.props.className, 'dsh-ig ig-settings');
+    return tree.props['data-ig-theme'];
+  };
+  const choice = (value) => findByType('input', { type: 'radio', value });
+  const select = (value) => { choice(value).props.onChange(); tree = rerender(); };
+  const argsRaw = JSON.stringify({ prompt: 'A quiet landscape', resolution: '1536x1024', format: 'png' });
+  const running = { phase: 'start', block: { argsRaw } };
+  try {
+    const savedRequests = mutations.length;
+    memory.set(paletteKey, 'forest');
+    sync(paletteKey);
+    await openSettingsTab('模型连接');
+    const model = () => findByType('input', { name: 'model' });
+    model().props.onChange({ target: { value: 'unsaved-model' } });
+    tree = rerender();
+    chooseTab('主题设置');
+    assert.equal(settings(), 'modern');
+    assert.deepEqual(findAllByType('input', { type: 'radio' }).map(({ props }) => [props.value, props.checked]),
+      [['modern', true], ['minimal', false], ['classic', false]]);
+    assert.equal(findByText('保存'), null);
+    assert.ok(findByText('有未保存的修改'));
+
+    select('minimal');
+    assert.equal(settings(), 'minimal');
+    assert.equal(memory.get(key), 'minimal');
+    assert.equal(memory.get(paletteKey), 'forest');
+    assert.equal(findByType('button', { className: 'ig-swatch' }), null);
+    findByText('返回配置').props.onClick();
+    tree = rerender();
+    assert.equal(findByText('模型连接').props['aria-selected'], true);
+    assert.equal(model().props.value, 'unsaved-model');
+    assert.ok(findByText('有未保存的修改'));
+    assert.equal(mutations.length, savedRequests);
+
+    renderCard(running);
+    assert.equal(tree.props['data-ig-theme'], 'minimal');
+    assert.equal(findByType('div', { className: 'ig-frame ig-stage' }), null);
+    assert.equal(findByType('div', { className: 'ig-art ig-flow' }), null);
+    const status = findByType('span', { role: 'status' });
+    assert.equal(status.props.key, undefined);
+    assert.equal(status.children, findByText('生成中…'));
+    assert.ok(findByText('1536×1024'));
+    assert.equal(promptTextOf(tree), 'A quiet landscape');
+    assert.equal(findByType('div', { role: 'progressbar' }).props['aria-valuenow'], undefined);
+    renderCard(settledCard(argsRaw, { images: [{ path: '/still.png' }] }));
+    assert.equal(tree.props['data-ig-theme'], 'minimal');
+    assert.ok(findByType('img'));
+
+    tree = mount();
+    await settle();
+    select('classic');
+    assert.equal(settings(), 'classic');
+    assert.equal(memory.get(key), 'classic');
+    assert.equal(findByType('button', { className: 'ig-swatch', 'aria-label': '森林' }).props['aria-pressed'], true);
+    renderCard(running);
+    assert.equal(tree.props['data-ig-theme'], 'classic');
+    assert.equal(tree.props['data-flow-palette'], 'forest');
+    assert.ok(findByType('div', { className: 'ig-art ig-flow' }));
+    assert.ok(findByType('svg', { className: 'ig-stars' }));
+
+    // Starting a fresh module reads the preference from storage, not the old module's store.
+    let coldCard;
+    const coldPlugin = captured.factory(() => react);
+    const disposers = [];
+    try {
+      coldPlugin.apply({ locale: localeService, remote: { settings: settingsApi }, effect: (fn) => disposers.push(fn()),
+        slots: { inject: (_name, callback) => callback(), register: (slot, component) => {
+          if (slot.key === 'generate_image') coldCard = component;
+        } } });
+      assert.equal(react.createElement(coldCard, running).props['data-ig-theme'], 'classic');
+    } finally {
+      for (const dispose of disposers.reverse()) dispose?.();
+    }
+
+    memory.set(key, 'minimal');
+    sync(key, {});
+    rerenderCard();
+    assert.equal(tree.props['data-ig-theme'], 'classic');
+    sync(key);
+    rerenderCard();
+    assert.equal(tree.props['data-ig-theme'], 'minimal');
+    memory.set(key, 'unsupported');
+    sync(key);
+    rerenderCard();
+    assert.equal(tree.props['data-ig-theme'], 'modern');
+    assert.equal(memory.get(key), 'unsupported');
+    memory.clear();
+    sync(null);
+    rerenderCard();
+    assert.equal(tree.props['data-flow-palette'], 'rainbow');
+  } finally {
+    memory.clear();
+    sync(null);
+    if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    else delete globalThis.localStorage;
+  }
+});
+
+await check('an in-flight settings error is still reported on the independent theme tab', async () => {
+  const original = settingsApi.mutate;
+  let reply;
+  try {
+    await openSettingsTab('模型连接');
+    settingsApi.mutate = () => new Promise((resolve) => { reply = resolve; });
+    const saving = findByText('保存').props.onClick();
+    tree = rerender();
+    chooseTab('主题设置');
+    assert.ok(findByText('保存中...'));
+    assert.equal(findByText('保存'), null);
+    assert.equal(findByType('input', { type: 'radio', value: 'modern' }).props.checked, true);
+
+    reply({ ok: false, error: { code: 'EPERM', message: 'write failed during theme switch' } });
+    await saving;
+    tree = rerender();
+    assert.ok(findByText('write failed during theme switch'));
+    assert.ok(findByText('返回配置'));
+  } finally {
+    settingsApi.mutate = original;
   }
 });
 
@@ -1045,7 +1207,7 @@ await check('the four panels share one draft, remask the key and save changes to
   const active = (index) => {
     const items = tabs();
     const panels = findAllByType('div', { role: 'tabpanel', hidden: false });
-    assert.equal(items.length, 4);
+    assert.equal(items.length, 5);
     assert.equal(panels.length, 1);
     assert.deepEqual(items.filter((item) => item.props['aria-selected']), [items[index]]);
     assert.equal(items[index].props.tabIndex, 0);
@@ -1058,31 +1220,36 @@ await check('the four panels share one draft, remask the key and save changes to
     active(index);
   };
   active(0);
+  go(1);
   findByType('button', { 'aria-label': 'gpt-image-2.6-flare' }).props.onClick();
   findByText('显示').props.onClick();
   tree = rerender();
   assert.equal(findByType('input', { name: 'secret' }).props.type, 'text');
-  go(1);
+  go(2);
   findByText('1536×1024').props.onClick();
   findByType('select', { name: 'outputFormat' }).props.onChange({ target: { value: 'jpeg' } });
-  go(2);
+  go(3);
   assert.match(findByType('code').children, /日落\.jpg$/);
   findByType('button', { title: '{index}' }).props.onClick();
   tree = rerender();
   assert.match(findByType('code').children, /日落1\.jpg$/);
-  go(3);
+  go(4);
   const switches = findAllByType('input', { role: 'switch' });
   assert.equal(switches.length, 3);
   switches[1].props.onChange({ target: { checked: false } });
   go(0);
+  assert.equal(findByType('fieldset', { className: 'ig-form' }).props.hidden, true);
+  assert.ok(findByType('input', { type: 'radio', value: 'minimal' }));
+  go(1);
   assert.equal(findByType('input', { name: 'secret' }).props.type, 'password');
   assert.equal(findByType('input', { name: 'model' }).props.value, 'gpt-image-2.6-flare');
   assert.ok(findByText('有未保存的修改'));
-  go(1);
+  go(2);
   assert.equal(findByText('1536×1024').props['aria-pressed'], true);
   assert.equal(findByType('input', { type: 'range' }).props.disabled, true);
   await findByText('保存').props.onClick();
   const saved = Object.fromEntries(mutations.at(-1).ops.map(({ path, value }) => [path[0], value]));
+  assert.equal(Object.hasOwn(saved, 'theme'), false);
   assert.equal(saved.model, 'gpt-image-2.6-flare');
   assert.equal(saved.defaultResolution, '1536x1024');
   assert.equal(saved.fileNameFormat, '{time}-{prompt}{index}');
@@ -1092,8 +1259,7 @@ await check('the four panels share one draft, remask the key and save changes to
 await check('reload confirms a dirty draft, cancellation and a failed read both preserve it', async () => {
   const original = settingsApi.describe;
   try {
-    tree = mount();
-    await settle();
+    await openSettingsTab('模型连接');
     await pump();
     // This fixture schedules the initial read on every render. Hold those background
     // reads so they cannot overwrite the draft while we exercise the explicit action.
@@ -1130,8 +1296,7 @@ await check('a missing model inherits the host default while an explicitly clear
   try {
     row.value = { ...original };
     delete row.value.model;
-    tree = mount();
-    await settle();
+    await openSettingsTab('模型连接');
     const model = () => findByType('input', { name: 'model' }).props;
     assert.equal(model().value, 'gpt-image-2.6-flare');
     model().onChange({ target: { value: '' } });
@@ -1151,6 +1316,8 @@ await check('missing connection fields link to their inputs without blocking unr
     assert.equal(findByText('保存').props.disabled, false);
     const setup = () => findByText(`生成图片前，请先填写${label}。`);
     assert.ok(setup(), `missing setup link for ${name}`);
+    chooseTab('主题设置');
+    assert.ok(setup(), `missing setup link on the first tab for ${name}`);
     setup().props.onClick();
     tree = rerender();
     assert.equal(findByText('模型连接').props['aria-selected'], true);
@@ -1166,7 +1333,7 @@ await check('keyboard navigation wraps and cross-panel validation points to the 
   await settle();
   const navigate = (key, expected) => {
     let focused, prevented;
-    const targets = Array.from({ length: 4 }, (_, i) => ({ focus() { focused = i; } }));
+    const targets = findAllByType('button', { role: 'tab' }).map((_, i) => ({ focus() { focused = i; } }));
     findByType('div', { role: 'tablist' }).props.onKeyDown({
       key, preventDefault() { prevented = true; }, currentTarget: { querySelectorAll: () => targets },
     });
@@ -1175,16 +1342,18 @@ await check('keyboard navigation wraps and cross-panel validation points to the 
     assert.equal(prevented, true);
     assert.equal(findAllByType('button', { role: 'tab' })[expected].props['aria-selected'], true);
   };
-  navigate('ArrowLeft', 3);
+  navigate('ArrowLeft', 4);
   navigate('ArrowRight', 0);
-  navigate('End', 3);
+  navigate('ArrowRight', 1);
+  navigate('End', 4);
   findByType('input', { name: 'requestTimeoutSec' }).props.onChange({ target: { value: '25' } });
   navigate('Home', 0);
-  assert.equal(findByText('保存').props.disabled, true);
+  assert.equal(findByText('保存'), null);
   findByText('前往「高级设置」').props.onClick();
   tree = rerender();
   const field = findByType('input', { name: 'requestTimeoutSec' });
   assert.equal(findByText('高级设置').props['aria-selected'], true);
+  assert.equal(findByText('保存').props.disabled, true);
   assert.equal(field.props['aria-invalid'], true);
   assert.ok(field.props['aria-describedby'].includes(findByText('超时须在 30 到 2,147,483 秒之间。').props.id));
   field.props.onChange({ target: { value: '45' } });
@@ -2022,8 +2191,7 @@ const sizeErrorOf = (node) => {
 };
 
 const typeIntoResolution = async (value) => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('默认参数');
   const field = findByType('input', { type: 'text', placeholder: '宽x高，如 1536x864' });
   if (!field) throw new Error('the resolution input is missing');
   field.props.onChange({ target: { value } });
@@ -2091,18 +2259,13 @@ await check('the form agrees with the host verdict table', async () => {
 
 await check('the form never calls an illegal size legal', async () => {
   for (const size of ['3840x3840', '1536x865', '5008x1008', '3856x1024', '640x832', 'nonsense']) {
-    tree = mount();
-    await settle();
-    const field = findByType('input', { type: 'text', placeholder: '宽x高，如 1536x864' });
-    field.props.onChange({ target: { value: size } });
-    tree = rerender();
-    if (sizeErrorOf(tree) === null) throw new Error(`${size} passed the form check`);
+    const { reason } = await typeIntoResolution(size);
+    if (reason === null) throw new Error(`${size} passed the form check`);
   }
 });
 
 await check('invalid defaults cannot be saved, but a small valid GIF is accepted', async () => {
-  tree = mount();
-  await settle();
+  await openSettingsTab('默认参数');
   const select = (choice, value) => {
     const field = findAllByType('select').find((node) => optionValues(node).includes(choice));
     field.props.onChange({ target: { value } });
@@ -2154,8 +2317,7 @@ await check('settings validate legacy mixed-case formats, unknown choices and in
       [{ outputFormat: 'GIF', defaultResolution: '512X512' }, null],
     ]) {
       row.value = { ...original, ...values };
-      tree = mount();
-      await settle();
+      await openSettingsTab('默认参数');
       assert.equal(findByText('保存').props.disabled, Boolean(expected));
       if (expected) assert.ok(JSON.stringify(tree).includes(expected), expected);
     }

@@ -34,44 +34,46 @@ window.__ModuleLoader__.load({
 
     const NAME_TOKENS = ['{time}', '{prompt}', '{index}', '{uniq}'];
     const NAME_PRESETS = ['{time}-{prompt}', '{prompt}-{time}', '{time}', '{prompt}'];
-    const FLOW_PALETTE_KEY = 'dsh-image-gen-plugin.flow-palette';
+    const THEMES = ['modern', 'minimal', 'classic'];
     const FLOW_PALETTES = [
+      { id: 'rainbow', colors: ['#f43f5e', '#facc15', '#2dd4bf', '#7055f5'] },
       { id: 'amber', colors: ['#ff3f2f', '#11d8a0', '#b9dc2b', '#ff7a18'] },
       { id: 'ocean', colors: ['#0077ff', '#19b9ed', '#12ddc6', '#6bdc8c'] },
       { id: 'forest', colors: ['#7fbb26', '#25b359', '#12a681', '#d9cf30'] },
       { id: 'berry', colors: ['#f43f6f', '#ff6850', '#d645cf', '#ffb43b'] },
+      { id: 'illusion', colors: ['#6d28d9', '#a855f7', '#4f46e5', '#e879f9'] },
     ];
-    const DEFAULT_FLOW_PALETTE = FLOW_PALETTES[0].id;
-    const validFlowPalette = (id) => FLOW_PALETTES.some((palette) => palette.id === id);
-    const readStoredFlowPalette = () => {
-      try {
-        const stored = globalThis.localStorage?.getItem(FLOW_PALETTE_KEY);
-        return validFlowPalette(stored) ? stored : DEFAULT_FLOW_PALETTE;
-      } catch {
-        return DEFAULT_FLOW_PALETTE;
-      }
-    };
-    const flowPaletteStore = {
-      value: readStoredFlowPalette(),
-      listeners: new Set(),
-      subscribe(listener) {
-        flowPaletteStore.listeners.add(listener);
-        return () => flowPaletteStore.listeners.delete(listener);
-      },
-      set(id, persist = true) {
-        if (!validFlowPalette(id) || flowPaletteStore.value === id) return;
-        flowPaletteStore.value = id;
+    // Appearance is a browser preference, independent of the Host's generation defaults.
+    function appearancePreference(key, options) {
+      const read = () => {
+        try {
+          const stored = globalThis.localStorage?.getItem(key);
+          if (options.includes(stored)) return stored;
+        } catch { /* Storage can be disabled. */ }
+        return options[0];
+      };
+      let value = read();
+      const listeners = new Set();
+      const set = (next, persist = true) => {
+        if (value === next || !options.includes(next)) return;
+        value = next;
         if (persist) {
-          try {
-            globalThis.localStorage?.setItem(FLOW_PALETTE_KEY, id);
-          } catch { /* Storage can be disabled; the choice still applies to this page. */ }
+          try { globalThis.localStorage?.setItem(key, next); } catch { /* Still applies in memory. */ }
         }
-        for (const listener of [...flowPaletteStore.listeners]) listener();
-      },
-    };
-    const subscribeFlowPalette = (listener) => flowPaletteStore.subscribe(listener);
-    const getFlowPalette = () => flowPaletteStore.value;
-    const useFlowPalette = () => useSyncExternalStore(subscribeFlowPalette, getFlowPalette);
+        for (const listener of [...listeners]) listener();
+      };
+      return {
+        key, set, sync: () => set(read(), false), getSnapshot: () => value,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+    }
+    const themeStore = appearancePreference('dsh-image-gen-plugin.theme', THEMES);
+    const flowPaletteStore = appearancePreference('dsh-image-gen-plugin.flow-palette', FLOW_PALETTES.map(({ id }) => id));
+    const usePluginTheme = () => useSyncExternalStore(themeStore.subscribe, themeStore.getSnapshot);
+    const useFlowPalette = () => useSyncExternalStore(flowPaletteStore.subscribe, flowPaletteStore.getSnapshot);
     const RESOLUTION_PRESETS = [
       'auto',
       '1024x1024',
@@ -125,13 +127,24 @@ window.__ModuleLoader__.load({
       sectionDefaults: 'Defaults',
       sectionFiles: 'Files',
       sectionAdvanced: 'Advanced',
+      sectionTheme: 'Theme settings',
+      labelTheme: 'Display theme',
+      hintTheme: 'Changes apply immediately in this browser. No need to save.',
+      theme_modern: 'Modern',
+      themeInfo_modern: 'Default look, with animated glass while generating.',
+      theme_minimal: 'Minimal',
+      themeInfo_minimal: 'Shows the generation status and prompt without animation.',
+      theme_classic: 'Classic',
+      themeInfo_classic: 'The gray look of 1.2.4, with the modern generation animation.',
       hintDefaults: 'A size, format or other option specified in a request overrides its default here.',
-      labelFlowPalette: 'Glass colors',
-      hintFlowPalette: 'Colors flowing behind the generation preview. Changes apply immediately and are kept on this device.',
+      labelFlowPalette: 'Generation animation',
+      hintFlowPalette: 'Choose glass colors for the Modern and Classic themes.',
+      palette_rainbow: 'Rainbow',
       palette_amber: 'Amber',
       palette_ocean: 'Seafoam',
       palette_forest: 'Forest',
       palette_berry: 'Berry',
+      palette_illusion: 'Illusion',
       labelCount: 'Count',
       labelFormat: 'Output format',
       hintFormat: 'GIF and SVG require GPT Image 2.6. SVG supports one image and no source images.',
@@ -204,6 +217,7 @@ window.__ModuleLoader__.load({
       save: 'Save',
       saving: 'Saving...',
       reload: 'Reload',
+      backToConfig: 'Back to configuration',
       saved: 'Saved',
       conflict: 'Settings changed elsewhere. The latest settings were loaded. Reapply your changes before saving.',
       loading: 'Loading settings...',
@@ -276,13 +290,24 @@ window.__ModuleLoader__.load({
       sectionDefaults: '默认参数',
       sectionFiles: '文件保存',
       sectionAdvanced: '高级设置',
+      sectionTheme: '主题设置',
+      labelTheme: '显示主题',
+      hintTheme: '切换立即生效，仅保存在当前浏览器，无需点击「保存」。',
+      theme_modern: '现代',
+      themeInfo_modern: '默认现代风格，生成时展示毛玻璃动效。',
+      theme_minimal: '简约',
+      themeInfo_minimal: '生成时保留状态和提示词，不显示动画。',
+      theme_classic: '经典',
+      themeInfo_classic: '沿用 1.2.4 的灰色外观，保留现代毛玻璃动效。',
       hintDefaults: '只在调用未指定相应参数时使用这些默认值。',
-      labelFlowPalette: '毛玻璃配色',
-      hintFlowPalette: '生成动效里流动的颜色。切换立即生效，并保存在此设备。',
+      labelFlowPalette: '生成动效',
+      hintFlowPalette: '为「现代」和「经典」主题选择毛玻璃配色。',
+      palette_rainbow: '彩虹',
       palette_amber: '琥珀',
       palette_ocean: '海盐',
       palette_forest: '森林',
       palette_berry: '莓果',
+      palette_illusion: '幻觉',
       labelCount: '数量',
       labelFormat: '输出格式',
       hintFormat: 'GIF 和 SVG 需要 GPT Image 2.6。SVG 仅支持单张生成，不能带源图。',
@@ -355,6 +380,7 @@ window.__ModuleLoader__.load({
       save: '保存',
       saving: '保存中...',
       reload: '重新读取',
+      backToConfig: '返回配置',
       saved: '已保存',
       conflict: '设置已在别处改动，已重新读取。请重新填写本次修改后再保存。',
       loading: '正在读取设置...',
@@ -459,6 +485,7 @@ window.__ModuleLoader__.load({
       defaults: 'M3 7h4m4 0h10M3 17h10m4 0h4M7 4v6h4V4zM13 14v6h4v-6z',
       files: 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18',
       advanced: 'M8 8l-5 4 5 4m8-8 5 4-5 4m-2-12-4 16',
+      theme: 'M12 3a9 9 0 1 0 9 9c0-1.7-1-2.5-2.5-2.5H17a2 2 0 0 1-2-2c0-.8.5-1.4.5-2.1C15.5 4 14 3 12 3zM7.5 10h.01M11 7h.01M7.5 14h.01M11 17h.01',
       model: 'M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5',
       link: 'M9 15l6-6m-5 0 4-4a4 4 0 0 1 6 6l-4 4m-2 0-4 4a4 4 0 0 1-6-6l4-4',
       key: 'M14 13a5.5 5.5 0 1 0-3-3l-8 8v3h4v-3h3v-2zM17 7h.01',
@@ -484,18 +511,32 @@ window.__ModuleLoader__.load({
 
     // The two slots may mount independently (including in a second document). Keep their
     // styles local to React's lifetime and never style host inputs or other tool cards.
+    const SHARED_MOTION = '.dsh-ig:not(:where(.ig-card[data-ig-theme=minimal]))';
     const SHARED_CSS = `
       .dsh-ig {
         --ig-ink: ${TOKENS.text}; --ig-muted: ${TOKENS.muted}; --ig-border: ${TOKENS.border};
         --ig-bg: ${TOKENS.input}; --ig-layer: ${TOKENS.surface}; --ig-brand: ${TOKENS.accent};
         --ig-danger: ${TOKENS.danger}; --ig-success: var(--dsw-alias-state-success-primary, var(--ig-brand));
+        --ig-danger-ink: color-mix(in srgb, var(--ig-danger) 82%, var(--ig-ink));
         --ig-highlight: var(--dsw-alias-link, var(--ig-brand));
         --ig-accent: color-mix(in srgb, var(--ig-highlight) 76%, var(--ig-ink));
         --ig-tint: color-mix(in srgb, var(--ig-highlight) 9%, transparent);
         --ig-wash: color-mix(in srgb, var(--ig-ink) 4%, transparent);
+        --ig-control-border: var(--dsw-alias-border-l2, var(--ig-border));
+        --ig-footer-bg: var(--dsw-alias-bg-layer-2, var(--ig-bg));
         --ig-ease: cubic-bezier(.2,.75,.24,1);
         min-width: 0; max-width: 100%; font-size: 13px; line-height: 1.5; color: var(--ig-ink);
         overflow-wrap: anywhere; text-align: start;
+      }
+      /* Match the 1.2.4 neutral surfaces and borders, including on hosts that renamed these aliases. */
+      .dsh-ig[data-ig-theme=classic] {
+        --ig-ink: var(--dsw-alias-text-primary, ${TOKENS.text});
+        --ig-muted: var(--dsw-alias-text-secondary, ${TOKENS.muted});
+        --ig-border: var(--dsw-alias-border-secondary, color-mix(in srgb, var(--ig-ink) 18%, transparent));
+        --ig-layer: var(--dsw-alias-bg-elevated, color-mix(in srgb, var(--ig-ink) 5%, var(--ig-bg)));
+        --ig-highlight: var(--ig-ink);
+        --ig-control-border: var(--ig-border);
+        --ig-footer-bg: var(--ig-layer);
       }
       .dsh-ig, .dsh-ig * { box-sizing: border-box; }
       .dsh-ig :is(button, input, select) { font: inherit; color: inherit; min-width: 0; margin: 0; }
@@ -508,9 +549,10 @@ window.__ModuleLoader__.load({
       .dsh-ig .ig-icon { display: block; flex: none; }
       .dsh-ig .ig-note { font-size: 12px; line-height: 1.55; color: var(--ig-muted); }
       .dsh-ig .ig-input {
-        width: 100%; min-height: 36px; padding: 7px 10px; border: 1px solid var(--dsw-alias-border-l2, var(--ig-border));
+        width: 100%; min-height: 36px; padding: 7px 10px; border: 1px solid var(--ig-control-border);
         border-radius: 9px; color: var(--ig-ink); background: var(--ig-bg);
       }
+      .dsh-ig[data-ig-theme=classic] .ig-input { border-radius: 6px; corner-shape: round; }
       .dsh-ig .ig-input::placeholder { color: var(--ig-muted); opacity: .82; }
       .dsh-ig .ig-input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--ig-ink) 30%, transparent); }
       .dsh-ig .ig-input:focus { border-color: var(--ig-highlight); box-shadow: 0 0 0 3px var(--ig-tint); outline: none; }
@@ -525,13 +567,13 @@ window.__ModuleLoader__.load({
       @keyframes dsh-ig-scan { from { transform: translateX(-105%); } to { transform: translateX(270%); } }
       @keyframes dsh-ig-draw { from { stroke-dashoffset: 26; } }
       @media (prefers-reduced-motion: no-preference) {
-        .dsh-ig .ig-progress::before { animation: dsh-ig-scan 1.85s ease-in-out infinite; }
-        .dsh-ig :is(button, .ig-input, .ig-switch input) {
+        ${SHARED_MOTION} .ig-progress::before { animation: dsh-ig-scan 1.85s ease-in-out infinite; }
+        ${SHARED_MOTION} :is(button, .ig-input, .ig-switch input) {
           transition: background-color .18s, color .18s, border-color .18s, box-shadow .18s, transform .16s var(--ig-ease);
         }
-        .dsh-ig button:enabled:not([aria-disabled=true]):active { transform: scale(.975); }
-        .dsh-ig .ig-arrow { transition: transform .22s var(--ig-ease); }
-        .dsh-ig .ig-check { stroke-dasharray: 26; animation: dsh-ig-draw .36s var(--ig-ease); }
+        ${SHARED_MOTION} button:enabled:not([aria-disabled=true]):active { transform: scale(.975); }
+        ${SHARED_MOTION} .ig-arrow { transition: transform .22s var(--ig-ease); }
+        ${SHARED_MOTION} .ig-check { stroke-dasharray: 26; animation: dsh-ig-draw .36s var(--ig-ease); }
       }
       @media (forced-colors: active) {
         .dsh-ig .ig-input:focus, .dsh-ig :is([aria-selected=true], [aria-pressed=true]) { outline: 2px solid Highlight; }
@@ -566,18 +608,19 @@ window.__ModuleLoader__.load({
         background-image: linear-gradient(160deg, color-mix(in srgb, var(--ig-highlight) 26%, transparent), transparent);
       }
       .ig-settings .ig-spark { position: absolute; right: 10px; top: 3px; color: var(--ig-accent); }
+      .ig-settings[data-ig-theme=classic] .ig-prints { filter: grayscale(1); }
       .ig-settings .ig-tabs {
-        position: relative; isolation: isolate; display: grid; grid-template-columns: repeat(4,minmax(0,1fr));
+        position: relative; isolation: isolate; display: grid; grid-template-columns: repeat(var(--ig-tab-count),minmax(0,1fr));
         border-radius: 12px; background: var(--ig-wash); padding: 4px; margin-bottom: 20px;
       }
       .ig-settings .ig-track {
-        position: absolute; z-index: -1; inset: 4px auto 4px 4px; width: calc((100% - 8px)/4); border-radius: 9px;
+        position: absolute; z-index: -1; inset: 4px auto 4px 4px; width: calc((100% - 8px)/var(--ig-tab-count)); border-radius: 9px;
         background: var(--ig-layer); box-shadow: 0 1px 4px color-mix(in srgb, var(--ig-ink) 10%, transparent), inset 0 0 0 1px var(--ig-border);
       }
       .ig-settings [role=tab] { color: var(--ig-muted); min-height: 34px; font-weight: 500; padding: 6px 4px; }
       .ig-settings [role=tab]:hover { color: var(--ig-ink); }
       .ig-settings [role=tab][aria-selected=true] { color: var(--ig-accent); font-weight: 600; }
-      .ig-settings .ig-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ig-danger); flex: none; }
+      .ig-settings .ig-dot { width: 6px; height: 6px; border-radius: 50%; corner-shape: round; background: var(--ig-danger); flex: none; }
       .ig-settings .ig-form { min-width: 0; padding: 0; margin: 0; border: 0; }
       .ig-settings .ig-form :is(button,input,select) { scroll-margin-block: 12px 122px; }
       .ig-settings .ig-panel:not([hidden]) { display: grid; gap: 18px; grid-template-columns: minmax(0,1fr); }
@@ -595,14 +638,25 @@ window.__ModuleLoader__.load({
       .ig-settings .ig-reveal:hover { background: var(--ig-wash); color: var(--ig-ink); }
       .ig-settings input[type=number] { padding-right: 40px; }
       .ig-settings .ig-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-      .ig-settings .ig-palette { margin-bottom: 18px; }
+      .ig-settings .ig-appearance { display: grid; gap: 18px; }
+      .ig-settings .ig-theme-options { margin: 0; padding: 0; border: 0; min-width: 0; }
+      .ig-settings .ig-theme-options legend { margin-bottom: 4px; padding: 0; }
+      .ig-settings .ig-theme-list { display: grid; gap: 6px; margin-top: 10px; }
+      .ig-settings .ig-theme-option {
+        display: flex; align-items: center; gap: 10px; border: 1px solid var(--ig-border);
+        border-radius: 9px; padding: 8px 12px; background: var(--ig-layer); cursor: pointer;
+      }
+      .ig-settings .ig-theme-option:hover { border-color: var(--ig-highlight); }
+      .ig-settings .ig-theme-option:has(input:checked) { border-color: var(--ig-highlight); background: var(--ig-tint); }
+      .ig-settings .ig-theme-option input { flex: none; accent-color: var(--ig-brand); }
+      .ig-settings .ig-theme-option :is(.ig-label, .ig-note) { display: block; }
       .ig-settings .ig-swatch { gap: 7px; padding: 5px 10px 5px 6px; min-height: 31px; border: 1px solid var(--ig-border); background-color: var(--ig-layer); }
       .ig-settings .ig-swatch:hover, .ig-settings .ig-swatch[aria-pressed=true] {
         border-color: color-mix(in srgb, var(--ig-highlight) 55%, transparent);
         background-color: var(--ig-tint);
       }
       .ig-settings .ig-swatch[aria-pressed=true] { font-weight: 600; box-shadow: inset 0 0 0 .5px var(--ig-highlight); }
-      .ig-settings .ig-swatch-color { width: 28px; height: 18px; border-radius: 5px; box-shadow: inset 0 0 0 1px #00000014; }
+      .ig-settings .ig-swatch-color { width: 28px; height: 18px; border-radius: 5px; box-shadow: inset 0 0 0 1px var(--ig-border); }
       .ig-settings .ig-chip {
         font-size: 12px; font-weight: 500; padding: 4px 9px; min-height: 29px; line-height: 1.4;
         border: 1px solid var(--ig-border); color: var(--ig-ink); background-color: var(--ig-layer);
@@ -635,28 +689,28 @@ window.__ModuleLoader__.load({
       .ig-settings .ig-switch + .ig-switch { border-top: 1px solid var(--ig-border); }
       .ig-settings .ig-switch input {
         appearance: none; flex: none; position: relative; width: 34px; height: 20px; padding: 0; cursor: pointer;
-        background: color-mix(in srgb, var(--ig-ink) 28%, transparent); border-radius: 12px; border: 0;
+        background: color-mix(in srgb, var(--ig-ink) 28%, transparent); border-radius: 12px; corner-shape: round; border: 0;
       }
       .ig-settings .ig-switch input::after {
-        content: ''; position: absolute; inset: 3px auto auto 3px; height: 14px; width: 14px; background: var(--ig-bg); border-radius: 50%;
+        content: ''; position: absolute; inset: 3px auto auto 3px; height: 14px; width: 14px; background: var(--ig-bg); border-radius: 50%; corner-shape: round;
       }
       .ig-settings .ig-switch input:checked { background: var(--ig-brand); }
       .ig-settings .ig-switch input:checked::after { transform: translateX(14px); }
       .ig-settings .ig-footer {
         position: sticky; bottom: 0; z-index: 1; margin-top: 20px; padding: 12px 0; border-top: 1px solid var(--ig-border);
-        background: var(--dsw-alias-bg-layer-2, var(--ig-bg)); display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr);
+        background: var(--ig-footer-bg); display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr);
       }
       /* The host's scrollport has a 24px bottom inset below sticky content. */
       .ig-settings .ig-footer::after { content: ''; position: absolute; inset: 100% 0 auto; height: 24px; background: inherit; pointer-events: none; }
       .ig-settings :is(.ig-footer-row, .ig-actions, .ig-issue, .ig-saved, .ig-confirm) { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
       .ig-settings .ig-confirm { padding: 10px; border-radius: 10px; background: var(--ig-wash); }
       .ig-settings .ig-confirm span { flex: 1 1 150px; }
-      .ig-settings .ig-confirm .ig-discard { color: var(--ig-danger); }
+      .ig-settings .ig-confirm .ig-discard { color: var(--ig-danger-ink); }
       .ig-settings .ig-setup { color: var(--ig-accent); font-size: 12px; text-align: start; }
       .ig-settings .ig-setup:hover { text-decoration: underline; text-underline-offset: 3px; }
       .ig-settings .ig-actions { margin-inline-start: auto; justify-content: end; }
       .ig-settings .ig-saved { color: color-mix(in srgb, var(--ig-success) 65%, var(--ig-ink)); gap: 4px; }
-      .ig-settings .ig-issue, .ig-settings .ig-empty [role=alert] { color: var(--ig-danger); font-size: 12px; max-height: 9em; overflow: auto; }
+      .ig-settings .ig-issue, .ig-settings .ig-empty [role=alert] { color: var(--ig-danger-ink); font-size: 12px; max-height: 9em; overflow: auto; }
       .ig-settings .ig-issue span { flex: 1 1 160px; }
       .ig-settings .ig-issue button { font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
       .ig-settings .ig-btn { min-height: 34px; padding: 6px 13px; border: 1px solid var(--ig-border); font-weight: 500; }
@@ -665,19 +719,21 @@ window.__ModuleLoader__.load({
       .ig-settings .ig-save:hover:enabled { background-color: var(--dsw-alias-button-primary-hover, var(--ig-brand)); }
       .ig-settings .ig-empty { padding: 28px 0; color: var(--ig-muted); }
       .ig-settings .ig-empty > * + * { margin-top: 14px; }
+      @container ig-settings (max-width: 535px) {
+        .ig-settings [role=tab] .ig-icon { display: none; }
+      }
       @container ig-settings (max-width: 450px) {
         .ig-settings .ig-pair { grid-template-columns: minmax(0,1fr); gap: 14px; }
+        .ig-settings .ig-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }
+        .ig-settings .ig-track { display: none; }
         .ig-settings [role=tab] { font-size: 12px; gap: 3px; }
-        .ig-settings [role=tab] .ig-icon { display: none; }
+        .ig-settings [role=tab][aria-selected=true] { background: var(--ig-layer); box-shadow: inset 0 0 0 1px var(--ig-border); }
         .ig-settings .ig-prints { width: 94px; }
         .ig-settings .ig-spark { right: 0; }
         .ig-settings .ig-sizes button { flex-direction: column; gap: 5px; }
       }
       @container ig-settings (max-width: 330px) {
         .ig-settings .ig-prints { display: none; }
-        .ig-settings .ig-tabs { grid-template-columns: 1fr 1fr; }
-        .ig-settings .ig-track { display: none; }
-        .ig-settings [role=tab][aria-selected=true] { background: var(--ig-layer); box-shadow: inset 0 0 0 1px var(--ig-border); }
         .ig-settings .ig-sizes { grid-template-columns: repeat(2,minmax(0,1fr)); }
       }
       @media (forced-colors: active) {
@@ -698,6 +754,7 @@ window.__ModuleLoader__.load({
     }
 
     const TABS = [
+      ['theme', 'sectionTheme'],
       ['connection', 'sectionConnection'], ['defaults', 'sectionDefaults'],
       ['files', 'sectionFiles'], ['advanced', 'sectionAdvanced'],
     ];
@@ -712,7 +769,8 @@ window.__ModuleLoader__.load({
         change(TABS[target][0]);
         event.currentTarget.querySelectorAll('[role=tab]')[target].focus();
       };
-      return h('div', { className: 'ig-tabs', role: 'tablist', 'aria-label': t('title'), onKeyDown },
+      return h('div', { className: 'ig-tabs', role: 'tablist', 'aria-label': t('title'), onKeyDown,
+        style: { '--ig-tab-count': TABS.length } },
         h('span', { 'aria-hidden': true, className: 'ig-track', style: { transform: `translateX(${100 * index}%)` } }),
         TABS.map(([key, label]) => h('button', {
           key, id: `${id}-tab-${key}`, role: 'tab', type: 'button', tabIndex: current === key ? 0 : -1,
@@ -942,7 +1000,8 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function PalettePicker({ id, flowPalette, t }) {
+    function PalettePicker({ id, t }) {
+      const flowPalette = useFlowPalette();
       return h('div', { className: 'ig-row ig-palette', role: 'group', 'aria-labelledby': `${id}-palette` },
         h('div', { className: 'ig-label', id: `${id}-palette` }, t('labelFlowPalette')),
         h('div', { className: 'ig-chips' }, FLOW_PALETTES.map((item) => h('button', {
@@ -956,14 +1015,35 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function ThemeSettings({ id, theme, t }) {
+      return h('div', { className: 'ig-appearance' },
+        h('fieldset', { className: 'ig-theme-options', 'aria-describedby': `${id}-theme-hint` },
+          h('legend', { className: 'ig-label' }, t('labelTheme')),
+          h('div', { className: 'ig-note', id: `${id}-theme-hint` }, t('hintTheme')),
+          h('div', { className: 'ig-theme-list' }, THEMES.map((value) => {
+            const label = `${id}-theme-${value}`;
+            return h('label', { key: value, className: 'ig-theme-option' },
+              h('input', { type: 'radio', name: `${id}-theme`, value, checked: theme === value,
+                'aria-labelledby': label, 'aria-describedby': `${label}-info`, onChange: () => themeStore.set(value) }),
+              h('span', null,
+                h('span', { className: 'ig-label', id: label }, t(`theme_${value}`)),
+                h('span', { className: 'ig-note', id: `${label}-info` }, t(`themeInfo_${value}`))),
+            );
+          })),
+        ),
+        theme === 'minimal' ? null : h(PalettePicker, { id, t }),
+      );
+    }
+
     function makeSettingsSection(resolveApi) {
       return function SettingsSection() {
         const t = useLanguage();
-        const flowPalette = useFlowPalette();
+        const theme = usePluginTheme();
         const id = React.useId();
         const root = React.useRef(null);
         const focusTarget = React.useRef(null);
-        const [tab, setTab] = useState('connection');
+        const lastConfigTab = React.useRef('connection');
+        const [tab, setTab] = useState('theme');
         const [state, setState] = useState({ status: 'loading' });
         const [form, setForm] = useState(null);
         const [keyVisible, setKeyVisible] = useState(false);
@@ -1022,6 +1102,7 @@ window.__ModuleLoader__.load({
 
         const changeTab = (next) => {
           if (next !== tab) setKeyVisible(false);
+          if (next === 'theme' && tab !== 'theme') lastConfigTab.current = tab;
           setConfirmReload(false);
           setTab(next);
         };
@@ -1085,16 +1166,21 @@ window.__ModuleLoader__.load({
           setRefreshing(true);
           try { await load(true); } finally { setRefreshing(false); }
         };
-        const shell = (...children) => h('div', { className: 'dsh-ig ig-settings', ref: root },
+        const shell = (...children) => h('div', { className: 'dsh-ig ig-settings', 'data-ig-theme': theme, ref: root },
           h('style', null, SHARED_CSS + SETTINGS_CSS), ...children);
+        const appearance = () => h(ThemeSettings, { id, theme, t });
         if (state.status !== 'ready') {
           const loading = state.status === 'loading';
-          return shell(h(PalettePicker, { id, flowPalette, t }), h('div', { className: 'ig-empty' },
-            h('div', { role: state.status === 'error' ? 'alert' : 'status' },
-              state.message ?? t(loading ? 'loading' : 'missing')),
-            loading ? progress(t('loading')) : h('button', { type: 'button', className: 'ig-btn', onClick: reload },
-              icon('reload'), t('reload')),
-          ));
+          return shell(
+            h('div', { className: 'ig-empty' },
+              h('div', { role: state.status === 'error' ? 'alert' : 'status' },
+                state.message ?? t(loading ? 'loading' : 'missing')),
+              loading ? progress(t('loading')) : h('button', { type: 'button', className: 'ig-btn', onClick: reload },
+                icon('reload'), t('reload')),
+            ),
+            loading ? null : h('h2', null, t('sectionTheme')),
+            loading ? null : appearance(),
+          );
         }
 
         const errorTab = problem && (['safetyIdentifier', 'requestTimeoutSec', 'moderation'].includes(problem.name)
@@ -1130,12 +1216,19 @@ window.__ModuleLoader__.load({
         const presets = { form, patch, t };
         const compressionHint = !form.sendsOutputCompression ? 'notSent'
           : ['jpeg', 'webp'].includes(form.outputFormat) ? null : 'compressionFormats';
+        const onThemeTab = tab === 'theme';
+        const needsSetup = missing && state.writable && !problem && !pending && !confirmReload;
+        const returnToConfig = () => {
+          const previous = lastConfigTab.current;
+          changeTab(previous);
+          root.current?.querySelector(`[aria-controls="${id}-panel-${previous}"]`)?.focus();
+        };
 
         return shell(
           h(SettingsHeader, { form, t }),
           h(SettingsTabs, { id, current: tab, change: changeTab, errorTab, t }),
-          h(PalettePicker, { id, flowPalette, t }),
-          h('fieldset', { className: 'ig-form', disabled: pending || !state.writable, 'aria-busy': pending },
+          panel('theme', appearance()),
+          h('fieldset', { className: 'ig-form', hidden: onThemeTab, disabled: pending || !state.writable, 'aria-busy': pending },
             panel('connection',
               row('model', 'labelModel', 'hintModel', (input) => [
                 h(TextField, { ...input, key: 'model', symbol: 'model', placeholder: BUILTIN_MODELS[0] }),
@@ -1198,7 +1291,7 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-          h('footer', { className: 'ig-footer' },
+          onThemeTab && !dirty && !pending && !message && !problem && !needsSetup ? null : h('footer', { className: 'ig-footer' },
             problem ? h('div', { className: 'ig-issue', role: 'alert', 'data-size-error': problem.reason },
               icon('error'), h('span', { id: `${id}-issue` }, problem.text),
               h('button', { type: 'button', onClick: () => focusField(errorTab, problem.name) },
@@ -1219,13 +1312,15 @@ window.__ModuleLoader__.load({
             ) : null,
             h('div', { className: 'ig-footer-row' },
               h('div', { role: 'status', className: 'ig-note' },
-                !state.writable ? t('readOnly') : message?.kind === 'ok'
+                !state.writable && !onThemeTab ? t('readOnly') : message?.kind === 'ok'
                   ? h('span', { className: 'ig-saved' }, icon('check'), message.text)
-                  : refreshing ? t('loading') : dirty && !busy ? t('unsaved') : null),
-              missing && state.writable && !problem && !pending && !confirmReload ? h('button', {
+                  : pending ? t(busy ? 'saving' : 'loading') : dirty ? t('unsaved') : null),
+              needsSetup ? h('button', {
                 type: 'button', className: 'ig-setup', onClick: () => focusField('connection', missing),
               }, t('connectionNeeded').replace('{field}', t(CONNECTION_LABELS[missing])), icon('arrow', 13)) : null,
-              h('div', { className: 'ig-actions' },
+              onThemeTab ? (dirty || message?.kind === 'error') && !problem ? h('button', {
+                type: 'button', className: 'ig-setup', onClick: returnToConfig,
+              }, t('backToConfig'), icon('arrow', 13)) : null : h('div', { className: 'ig-actions' },
                 h('button', { className: 'ig-btn', type: 'button', disabled: pending,
                   onClick: () => dirty ? setConfirmReload(true) : reload() }, icon('reload', 15), t('reload')),
                 h('button', { className: 'ig-btn ig-save', type: 'button', disabled: !canSave, onClick: save },
@@ -1380,11 +1475,24 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const CARD_MOTION = '.ig-card:not(:where([data-ig-theme=minimal]))';
     const CARD_CSS = `
       .dsh-ig.ig-card {
+        /* The waiting illustration uses a fixed palette, separate from UI colors. */
+        --ig-art-paper: #fff;
+        --ig-art-track: #51457538;
+        --ig-art-track-edge: #ffffff40;
+        --ig-art-beam: #ffffffb3;
+        --ig-art-grain-warm: #ffe375;
+        --ig-art-grain-cool: #007958;
+        --ig-art-glint-shadow: #97460970;
         container: ig-card / inline-size; width: 100%; background: var(--ig-layer); border: 1px solid var(--ig-border);
         border-radius: 16px; padding: 14px; margin: 8px 0; min-width: 0;
       }
+      .dsh-ig.ig-card[data-ig-theme=classic] { border-radius: 8px; corner-shape: round; padding: 12px; margin: 6px 0; }
+      .ig-card[data-ig-theme=classic] :is(.ig-frame, .ig-pane, .ig-action) { border-radius: 6px; corner-shape: round; }
+      .ig-card[data-ig-theme=classic] .ig-pane { background: var(--ig-bg); border: 1px solid var(--ig-border); }
+      .ig-card[data-ig-theme=minimal] > .ig-progress { margin-top: 10px; }
       .ig-card .ig-heading, .ig-card .ig-state, .ig-card .ig-heading strong, .ig-card .ig-meta,
       .ig-card .ig-caption-title, .ig-card .ig-tools, .ig-card .ig-live-label { display: flex; align-items: center; gap: 7px; }
       .ig-card .ig-heading { flex-wrap: wrap; gap: 6px 10px; }
@@ -1393,7 +1501,7 @@ window.__ModuleLoader__.load({
       .ig-card .ig-state { font-size: 12px; color: var(--ig-muted); gap: 4px; }
       .ig-card [data-tone=working] { color: var(--ig-accent); }
       .ig-card [data-tone=done], .ig-card .ig-copied { color: color-mix(in srgb, var(--ig-success) 65%, var(--ig-ink)); }
-      .ig-card [data-tone=error] { color: var(--ig-danger); }
+      .ig-card [data-tone=error] { color: var(--ig-danger-ink); }
       .ig-card .ig-meta { margin-inline-start: auto; font-size: 12px; color: var(--ig-muted); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
       .ig-card .ig-meta > span + span::before { content: '·'; margin-inline-end: 7px; }
       .ig-card .ig-body { display: grid; grid-template-columns: minmax(0,1fr); align-items: start; gap: 12px 16px; margin-top: 12px; }
@@ -1407,10 +1515,10 @@ window.__ModuleLoader__.load({
       }
       .ig-card .ig-stage > .ig-progress {
         position: absolute; inset: auto 7% 7%; width: 86%; height: 3px; z-index: 5;
-        background: #51457538; box-shadow: 0 0 0 1px #ffffff40;
+        background: var(--ig-art-track); box-shadow: 0 0 0 1px var(--ig-art-track-edge);
       }
       .ig-card .ig-stage > .ig-progress::before {
-        background: linear-gradient(90deg, transparent, #fff 36% 84%, #ffffffb3);
+        background: linear-gradient(90deg, transparent, var(--ig-art-paper) 36% 84%, var(--ig-art-beam));
         animation-duration: 2s;
       }
       .ig-card .ig-art, .ig-card .ig-abstract,
@@ -1423,7 +1531,7 @@ window.__ModuleLoader__.load({
       }
       /* A white glass base keeps the color washes independent of the host theme. */
       .ig-card .ig-flow {
-        background: #fff;
+        background: var(--ig-art-paper);
       }
       .ig-card .ig-abstract { width: 100%; height: 100%; overflow: visible; z-index: 1; }
       .ig-card .ig-wash { stroke-linecap: round; stroke-width: 82; opacity: .42; transform-origin: center; }
@@ -1437,12 +1545,12 @@ window.__ModuleLoader__.load({
       }
       .ig-card .ig-grain {
         z-index: 3; opacity: .08;
-        background-image: radial-gradient(#ffe375 .65px, transparent .8px), radial-gradient(#007958 .55px, transparent .8px);
+        background-image: radial-gradient(var(--ig-art-grain-warm) .65px, transparent .8px), radial-gradient(var(--ig-art-grain-cool) .55px, transparent .8px);
         background-position: 0 0, 1.5px 1.5px; background-size: 4px 4px, 5px 5px;
       }
       .ig-card .ig-stars {
-        position: absolute; inset: 0; z-index: 5; width: 100%; height: 100%; color: #fff;
-        filter: drop-shadow(0 1px 5px #97460970);
+        position: absolute; inset: 0; z-index: 5; width: 100%; height: 100%; color: var(--ig-art-paper);
+        filter: drop-shadow(0 1px 5px var(--ig-art-glint-shadow));
       }
       .ig-card .ig-solo .ig-item { display: contents; }
       .ig-card .ig-gallery { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); }
@@ -1458,7 +1566,7 @@ window.__ModuleLoader__.load({
         background-size: 16px 16px;
       }
       .ig-card .ig-frame .ig-open {
-        position: absolute; inset: 9px 9px auto auto; border-radius: 50%; padding: 5px; width: 25px; height: 25px;
+        position: absolute; inset: 9px 9px auto auto; border-radius: 50%; corner-shape: round; padding: 5px; width: 25px; height: 25px;
         color: var(--ig-ink); background: var(--ig-layer); opacity: 0;
       }
       .ig-card .ig-thumb:is(:hover,:focus-visible) .ig-open { opacity: 1; }
@@ -1527,16 +1635,16 @@ window.__ModuleLoader__.load({
         to { filter: blur(0); transform: scale(1); }
       }
       @media (prefers-reduced-motion: no-preference) {
-        .ig-card .ig-frame { transition: aspect-ratio .32s var(--ig-ease); }
+        ${CARD_MOTION} .ig-frame { transition: aspect-ratio .32s var(--ig-ease); }
         .ig-card .ig-flow .ig-wash-a { animation: dsh-ig-glass-wash-a 8s ease-in-out infinite; }
         .ig-card .ig-flow .ig-wash-b { animation: dsh-ig-glass-wash-b 8s ease-in-out infinite -1.6s; }
         .ig-card .ig-flow .ig-wash-c { animation: dsh-ig-glass-wash-c 8s ease-in-out infinite -3.2s; }
         .ig-card .ig-flow .ig-wash-d { animation: dsh-ig-glass-wash-d 8s ease-in-out infinite -4.8s; }
         .ig-card .ig-stars path { transform-box: fill-box; transform-origin: center; animation: dsh-ig-glint 4s ease-in-out infinite; }
-        .ig-card [data-preview=ready] .ig-art { transition: opacity .48s, visibility 0s .48s; }
-        .ig-card [data-preview=ready] img { animation: dsh-ig-focus .58s var(--ig-ease); }
-        .ig-card .ig-open { transition: opacity .18s; }
-        .ig-card :is(.ig-expanded, .ig-diagnostic, .ig-copied, .ig-state, .ig-stage) { animation: dsh-ig-enter .28s var(--ig-ease); }
+        ${CARD_MOTION} [data-preview=ready] .ig-art { transition: opacity .48s, visibility 0s .48s; }
+        ${CARD_MOTION} [data-preview=ready] img { animation: dsh-ig-focus .58s var(--ig-ease); }
+        ${CARD_MOTION} .ig-open { transition: opacity .18s; }
+        ${CARD_MOTION} :is(.ig-expanded, .ig-diagnostic, .ig-copied, .ig-state, .ig-stage) { animation: dsh-ig-enter .28s var(--ig-ease); }
       }
       @media (prefers-reduced-motion: reduce) {
         .ig-card .ig-wash { animation: none; opacity: .5; }
@@ -2014,8 +2122,10 @@ window.__ModuleLoader__.load({
 
     function ToolCallView(props) {
       const t = useLanguage();
+      const theme = usePluginTheme();
+      const animated = theme !== 'minimal';
       const selectedPalette = useFlowPalette();
-      const flowColors = (FLOW_PALETTES.find((palette) => palette.id === selectedPalette) ?? FLOW_PALETTES[0]).colors;
+      const flowColors = animated ? (FLOW_PALETTES.find((palette) => palette.id === selectedPalette) ?? FLOW_PALETTES[0]).colors : null;
 
       const safeProps = props && typeof props === 'object' ? props : {};
       const block = safeProps.block && typeof safeProps.block === 'object' ? safeProps.block : {};
@@ -2080,7 +2190,8 @@ window.__ModuleLoader__.load({
         : renderPromptDisclosure(prompt, promptOpen, togglePrompt, t(promptOpen ? 'collapsePrompt' : 'expandPrompt'));
       const paramsView = renderParamsDisclosure(args, images, paramsOpen, toggleParams, t, failed ? undefined : field(meta, 'size'));
       const solo = images.length === 1 && Boolean(images[0].path);
-      const layout = solo || (running && (promptView || paramsView)) ? 'ig-solo' : images.length ? 'ig-batch' : '';
+      const showStage = running && animated;
+      const layout = solo || (showStage && (promptView || paramsView)) ? 'ig-solo' : images.length ? 'ig-batch' : '';
       const previews = images.map(({ path, name }, index) => {
         const key = JSON.stringify([safeProps.sessionId, safeProps.callId ?? block.callId, index, path]);
         return path
@@ -2090,22 +2201,24 @@ window.__ModuleLoader__.load({
       });
 
       return h('div', {
-        className: 'dsh-ig ig-card', 'data-flow-palette': selectedPalette,
-        style: { '--ig-flow-a': flowColors[0], '--ig-flow-b': flowColors[1], '--ig-flow-c': flowColors[2], '--ig-flow-d': flowColors[3] },
+        className: 'dsh-ig ig-card', 'data-ig-theme': theme, 'data-flow-palette': flowColors ? selectedPalette : undefined,
+        style: flowColors ? { '--ig-flow-a': flowColors[0], '--ig-flow-b': flowColors[1], '--ig-flow-c': flowColors[2], '--ig-flow-d': flowColors[3] } : undefined,
       },
         h('style', null, SHARED_CSS + CARD_CSS),
         h('div', { className: 'ig-heading' },
           h('strong', null, icon('image', 18), t('cardTitle')),
-          h('span', { key: tone, className: 'ig-state', 'data-tone': tone, role: 'status' },
-            badge ? icon(badge, 14) : null, settled ? resultLabel : t('running')),
+          h('span', { role: 'status' },
+            h('span', { key: tone, className: 'ig-state', 'data-tone': tone },
+              badge ? icon(badge, 14) : null, settled ? resultLabel : t('running'))),
           summary.length ? h('div', { className: 'ig-meta' }, summary.map((item) => h('span', { key: item }, item))) : null,
         ),
+        running && !showStage ? progress(t('running')) : null,
         failure?.details ? h('div', {
           className: 'ig-pane ig-diagnostic', role: failure.stopped ? 'note' : 'alert', tabIndex: 0,
           style: { whiteSpace: 'pre-wrap', userSelect: 'text', maxHeight: 180, overflowY: 'auto' },
         }, failure.details) : null,
         h('div', { className: `ig-body ${layout}`, style: ratio && ratio < 1 ? { '--ig-column': `${Math.min(260, Math.round(312 * ratio))}px` } : undefined },
-          running ? h('div', { className: 'ig-frame ig-stage', 'data-wide': ratio > 1, style: frameStyle(ratio) },
+          showStage ? h('div', { className: 'ig-frame ig-stage', 'data-wide': ratio > 1, style: frameStyle(ratio) },
             h(LightField, { active: true }), progress(t('running'))) : null,
           layout === 'ig-batch' ? h('div', { className: 'ig-gallery' }, previews) : previews,
           promptView || paramsView ? h('div', { className: 'ig-info' }, promptView, paramsView) : null,
@@ -2161,16 +2274,17 @@ window.__ModuleLoader__.load({
         localeReader = () => activeLocale(localeService);
         localeStore.source = localeService;
         ctx.effect(() => {
-          const syncPalette = (event) => {
-            if (event.key !== FLOW_PALETTE_KEY && event.key !== null) return;
+          const syncAppearance = (event) => {
             try {
               if (event.storageArea !== globalThis.localStorage) return;
             } catch { return; }
-            flowPaletteStore.set(readStoredFlowPalette(), false);
+            for (const store of [themeStore, flowPaletteStore]) {
+              if (event.key === store.key || event.key === null) store.sync();
+            }
           };
-          window.addEventListener?.('storage', syncPalette);
-          return () => window.removeEventListener?.('storage', syncPalette);
-        }, 'image-generation: follow glass colors across tabs');
+          window.addEventListener?.('storage', syncAppearance);
+          return () => window.removeEventListener?.('storage', syncAppearance);
+        }, 'image-generation: follow appearance across tabs');
         ctx.effect(
           () => localeService.register(LOCALE_NS, { zh: ZH, en: EN }),
           'image-generation: copy dictionaries',
