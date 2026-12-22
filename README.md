@@ -300,6 +300,10 @@ dsh-image-gen-plugin/
 
 ## 更新记录
 
+### 2.1.1
+
+- **放宽 DSH 兼容上限**：`engines.dsh` 与 `@deepseek-ai/dsh-tools` peer 从 `>=0.2.1-rc.2 <=0.3.0` 改为 `>=0.2.1-rc.2 <0.4.0`。0.3 这一行的后续预发布与正式版都能直接安装，`0.4.0` 起拒绝。
+
 ### 2.1.0
 
 - 「主题设置」作为图片生成设置的首个标签，包含现代、简约和经典，切换立即生效。「生成动效」提供毛玻璃配色，新增默认配色「彩虹」和紫色「幻觉」。
@@ -390,9 +394,9 @@ dsh plugin --profile web add "D:\MyProject\deepseek-image-generation\dsh-image-g
 
 `1.2.2` 之前 peer 里逐个列精确版本（`0.2.1-rc.2 || 0.2.1-rc.5 || 0.2.2-rc.1`），每出一个 rc 就得发一版，漏掉一个的代价不是警告而是**整包消失**：Host 引导时用 `evaluatePluginCompatibility` 检查每个 profile bundle，不满足就跳过它，症状是工具和设置页一起不见。
 
-现在两处都写成 `>=0.2.1-rc.2 <=0.3.0`：
+现在两处都写成 `>=0.2.1-rc.2 <0.4.0`：
 
-- `engines.dsh` 是 Host 唯一认的兼容字段；声明了它，`@deepseek-ai/dsh-*` 的 peer 就不再参与兼容判定。判定用 `semver.satisfies(runtime, range, { includePrerelease: true })`，所以 `<=0.3.0` 覆盖 `0.3.0-rc.2` 这类预发布和 `0.3.0` 正式版，而 `0.3.1-alpha.1`（比 `0.3.0` 大）会被拒绝。
+- `engines.dsh` 是 Host 唯一认的兼容字段；声明了它，`@deepseek-ai/dsh-*` 的 peer 就不再参与兼容判定。判定用 `semver.satisfies(runtime, range, { includePrerelease: true })`，所以 `<0.4.0` 覆盖整个 0.3 线（含 `0.3.0-rc.2` 这类预发布与后续版本），而 `0.4.0-alpha.1` 会被拒绝。
 - peer 区间保持同样的写法：peer 的**名字**是裸包名路由表（`readPeerNames` 只读键，不读值），值是一份给人看的同义声明。
 
 升级 DSH 小版本时只改这两处区间，不用再列；`checks/host.mjs` 会把两边都对一遍当前装着的 DSH。
