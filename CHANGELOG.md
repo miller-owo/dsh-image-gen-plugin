@@ -2,6 +2,12 @@
 
 [返回首页](README.md) · [GitHub Releases](https://github.com/miller-owo/dsh-image-gen-plugin/releases)
 
+## 2.1.3
+
+- 放宽 DSH 与 `@deepseek-ai/dsh-tools` 版本范围，允许 `0.4.0-rc.1` 和 `0.4.x` 正式版，保留旧版支持；`0.5` 的预发布和正式版仍不在兼容范围内。
+- 接受 DSH `0.4.0-rc.1` 随附的 Schemastery `3.21.x`，并用自检覆盖候选版、正式版和兼容上限的版本判定。
+- 保留客户端关联服务的点号写法。DSH `0.4.0-rc.1` 会转成新键名，旧版仍可读取设置和打开图片所在文件夹。
+
 ## 2.1.2
 
 - 修复接口已返回大图、插件却在校验 Base64 时偶发 `Maximum call stack size exceeded` 而无法保存图片的问题。单张图片仍限 50 MiB，重试规则不变。

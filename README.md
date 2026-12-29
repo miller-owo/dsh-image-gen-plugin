@@ -4,7 +4,7 @@
 [![npm 月下载量](https://img.shields.io/npm/dm/dsh-image-gen-plugin?style=flat-square&label=Downloads&color=087F8C)](https://www.npmjs.com/package/dsh-image-gen-plugin)
 [![npm 累计下载量](https://img.shields.io/npm/dt/dsh-image-gen-plugin?style=flat-square&label=Total&color=0B7285)](https://www.npmjs.com/package/dsh-image-gen-plugin)
 [![GitHub 最新发布](https://img.shields.io/github/v/release/miller-owo/dsh-image-gen-plugin?style=flat-square&logo=github&label=Release&color=2563EB)](https://github.com/miller-owo/dsh-image-gen-plugin/releases/latest)
-[![DSH 兼容范围](https://img.shields.io/badge/DSH-%3E%3D0.2.1--rc.2%20%3C0.4.0-7057C7?style=flat-square)](#安装)
+[![DSH 兼容范围](https://img.shields.io/badge/DSH-0.2.1--rc.2%20to%200.4.x-7057C7?style=flat-square)](#安装)
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-168267?style=flat-square)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/miller-owo/dsh-image-gen-plugin?style=flat-square&label=Stars&color=B9770E)](https://github.com/miller-owo/dsh-image-gen-plugin/stargazers)
 
@@ -20,15 +20,15 @@
 dsh plugin --profile web add dsh-image-gen-plugin
 ```
 
-兼容 DeepSeek Harness `>=0.2.1-rc.2 <0.4.0`。如果你使用其他 profile，请将 `web` 换成对应名称。npm 与 GitHub 独立发布，若 npm 版本较旧，可按下方的 GitHub 标签安装。
+从插件 `2.1.3` 起支持 DeepSeek Harness `0.4.x`，并保留 `0.2.1-rc.2` 起的旧版支持。`0.4` 系列已验证 `0.4.0-rc.1`。如果 npm 上仍是插件 `2.1.2`，请按下方步骤安装新版源码。如果你使用其他 profile，请将 `web` 换成对应名称。
 
 <details>
 <summary>从 GitHub 或本地源码安装、升级与卸载</summary>
 
-**GitHub Release**：如需指定版本，例如包含大图保存修复的 `v2.1.2`，可按标签安装：
+**GitHub Release**：可按标签安装。使用 DSH `0.4.x` 时，请选择 `v2.1.3` 或更新版本。
 
 ```sh
-dsh plugin --profile web add "github:miller-owo/dsh-image-gen-plugin#v2.1.2"
+dsh plugin --profile web add "github:miller-owo/dsh-image-gen-plugin#v2.1.3"
 ```
 
 **本地源码**：从 [GitHub Releases](https://github.com/miller-owo/dsh-image-gen-plugin/releases) 下载源码并解压。在包含 `package.json` 的插件根目录用 PowerShell 执行下方命令，无需构建。DSH 会链接这个目录，请保留它。

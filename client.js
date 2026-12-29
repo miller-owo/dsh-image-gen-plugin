@@ -2280,6 +2280,7 @@ window.__ModuleLoader__.load({
 
     return {
 
+      // DSH 0.4 accepts legacy dotted service keys; DSH 0.2/0.3 need them.
       inject: ['slots', 'locale', 'remote', 'remote.settings'],
       apply(ctx) {
         const localeService = ctx.locale;

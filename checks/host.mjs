@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -912,18 +912,18 @@ await check('the manifest only names packages and versions this DSH release actu
   const semver = (() => {
     for (const root of packageRoots) {
       try {
-        return createRequire(join(root, 'noop.js'))('semver');
+        return createRequire(realpathSync(join(root, 'dsh-app-boot', 'package.json')))('semver');
       } catch {
         continue;
       }
     }
-    return null;
+    throw new Error('Could not resolve semver from DSH; set DSH_PACKAGE_ROOT to a DSH @deepseek-ai directory.');
   })();
+  const hostOptions = { includePrerelease: true };
   for (const [name, range] of Object.entries(manifest.peerDependencies ?? {})) {
     const found = installed(name);
     if (!found) throw new Error(`${name} is a peer but is not installed`);
-    if (!semver) continue;
-    if (!semver.satisfies(found.version, range, { includePrerelease: true })) {
+    if (!semver.satisfies(found.version, range, hostOptions)) {
       throw new Error(`${name} is installed at ${found.version}, which does not satisfy ${range}`);
     }
   }
@@ -938,13 +938,25 @@ await check('the manifest only names packages and versions this DSH release actu
   // dsh-app-boot, and skips a profile bundle that fails it: a stale gate is a missing tool, not a
   // warning. Check the same field the same way the Host does, prereleases included.
   const gate = manifest.engines?.dsh;
-  if (gate !== undefined) {
-    if (typeof gate !== 'string' || gate.trim() === '') throw new Error('engines.dsh must be a non-empty string');
-    const running = installed('@deepseek-ai/dsh-app-boot')?.version;
-    if (running !== undefined && semver && !semver.satisfies(running, gate, { includePrerelease: true })) {
-      throw new Error(`engines.dsh ${gate} does not admit the running dsh ${running}`);
+  const running = installed('@deepseek-ai/dsh-app-boot')?.version;
+  assert.ok(typeof gate === 'string' && gate.trim(), 'engines.dsh must be a non-empty string');
+  assert.ok(running && semver.satisfies(running, gate, hostOptions), `engines.dsh ${gate} does not admit the running dsh ${running}`);
+
+  for (const range of [gate, manifest.peerDependencies?.['@deepseek-ai/dsh-tools']]) {
+    assert.ok(typeof range === 'string' && range.trim(), 'dsh-tools must declare its DSH peer range');
+    for (const version of ['0.2.1-rc.2', '0.2.2-rc.5', '0.3.0-rc.2']) {
+      assert.ok(semver.satisfies(version, range, hostOptions), `${range} dropped support for DSH ${version}`);
+    }
+    // The 0.4.x clause must also work for package managers that do not set includePrerelease.
+    for (const version of ['0.4.0-rc.1', '0.4.0']) {
+      assert.ok(semver.satisfies(version, range), `${range} does not admit DSH ${version}`);
+    }
+    for (const version of ['0.2.1-rc.1', '0.5.0-alpha.1', '0.5.0']) {
+      assert.ok(!semver.satisfies(version, range, hostOptions), `${range} unexpectedly admits DSH ${version}`);
     }
   }
+  assert.ok(semver.satisfies('3.21.0', manifest.peerDependencies?.['@deepseek-ai/schemastery']),
+    'the Schemastery peer must admit the version shipped with DSH 0.4.0-rc.1');
 });
 
 const failures = results.filter((line) => line.startsWith('FAIL'));
